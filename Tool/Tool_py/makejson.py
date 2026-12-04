@@ -5,18 +5,19 @@ import sys,os
 import configparser
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), os.path.pardir)))
 from func_result import output_process_re
-from parse_config import read_config
-from merge_c_h import process_compile_commands, process_files
+from parse_config import get_project_kind, read_config
+from merge_c_h import get_last_source_id_map, process_files
+from src.pipeline.compile_targets import prepare_compile_target
 import shutil
+from source_split import split_no_test_dir_sources
 
 
-def _write_normalized_compile_commands(src_path, tmp_dir):
-    os.makedirs(tmp_dir, exist_ok=True)
-    normalized_path = os.path.join(tmp_dir, "compile_commands.normalized.json")
-    compile_commands = process_compile_commands(src_path, write_back=False)
-    with open(normalized_path, 'w') as f:
-        json.dump(compile_commands, f, indent=4)
-    return normalized_path
+def _write_normalized_compile_commands(cfg):
+    resolution = prepare_compile_target(cfg)
+    return (
+        os.path.join(cfg["Paths"]["tmp_dir"], "compile_commands.normalized.json"),
+        resolution.source_root,
+    )
 
 def clear_directory(directory_path):
     """清空指定目录的内容，但保留目录本身。"""
@@ -37,19 +38,27 @@ if __name__ == "__main__":
     config_path = sys.argv[1]
 
     cfg = read_config(config_path)
+    project_kind = get_project_kind(cfg)
     src_dir = cfg['Paths'].get('src_dir','')
     test_dir = cfg['Paths'].get('test_dir','')
     func_result_dir = cfg['Paths']['func_result_dir']
     tmp_dir = cfg['Paths']['tmp_dir']
     compile_commands_path = cfg['Paths']['compile_commands_path']
+    os.makedirs(func_result_dir, exist_ok=True)
 
-    normalized_compile_commands_path = _write_normalized_compile_commands(compile_commands_path, tmp_dir)
-    process_files(normalized_compile_commands_path, tmp_dir)
+    normalized_compile_commands_path, source_root = _write_normalized_compile_commands(cfg)
+    process_files(
+        normalized_compile_commands_path,
+        tmp_dir,
+        source_root=source_root,
+    )
+    source_id_map = get_last_source_id_map()
     
     # 获取函数名称
     get_c_functions_name(src_dir, # 函数内容
                          os.path.join(func_result_dir,'new_src.json'), # 函数名称保存
-                         normalized_compile_commands_path) # 编译命令路径
+                         normalized_compile_commands_path,
+                         source_id_map=source_id_map) # 编译命令路径
 
     # 函数名正则化
     output_process_re.process_file_func_name(os.path.join(func_result_dir,'new_src.json'), # 未处理json格式
@@ -65,7 +74,8 @@ if __name__ == "__main__":
         get_c_functions_name(test_dir, # 函数内容
                             os.path.join(func_result_dir,"new_test.json"), # 函数名称保存
                             normalized_compile_commands_path,
-                            is_test=True) # 编译命令路径
+                            is_test=True,
+                            source_id_map=source_id_map) # 编译命令路径
         # 函数名正则化
         
         output_process_re.process_file_func_name(os.path.join(func_result_dir,"new_test.json"), # 未处理json格式
@@ -80,8 +90,10 @@ if __name__ == "__main__":
         with open(os.path.join(func_result_dir,'new_src_processed.json'), 'r') as json_file:
             data_src = json.load(json_file)[0]
 
-        contains_main = {key: value for key, value in data_src.items() if 'main' in value}
-        not_contains_main = {key: value for key, value in data_src.items() if 'main' not in value}
+        not_contains_main, contains_main = split_no_test_dir_sources(
+            data_src,
+            project_kind=project_kind,
+        )
 
         with open(os.path.join(func_result_dir,'new_src_processed.json'), 'w') as json_file:
             json.dump([not_contains_main], json_file, indent=4)

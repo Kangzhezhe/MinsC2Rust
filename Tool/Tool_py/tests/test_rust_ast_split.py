@@ -6,10 +6,157 @@ from pathlib import Path
 SRC_ROOT = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(SRC_ROOT))
 
-from utils import split_rust_code_structural
+from utils import (
+    build_rust_ast_inventory,
+    extract_non_function_content,
+    extract_rust_functions,
+    rust_ast_inventories_equivalent,
+    split_rust_code_structural,
+    split_rust_top_level_items_structural,
+)
 
 
 class RustAstSplitTest(unittest.TestCase):
+    def test_lexical_function_split_keeps_outer_attributes_and_doc_comments(self):
+        code = """pub const READY: bool = true;
+
+#[cfg(any(
+    test,
+    feature = "legacy",
+))]
+#[test]
+/// [translation-retired]
+/// Reason: The safe API replaces this probe.
+/// Caller action: Test the safe API instead.
+pub fn legacy_probe() {
+    unimplemented!("translation-retired")
+}
+"""
+
+        functions, spans = extract_rust_functions(code)
+        extra = extract_non_function_content(code, spans)
+
+        self.assertIn("#[cfg(any(", functions["legacy_probe"])
+        self.assertIn("#[test]", functions["legacy_probe"])
+        self.assertIn("/// [translation-retired]", functions["legacy_probe"])
+        self.assertNotIn("translation-retired", extra)
+        self.assertIn("pub const READY", extra)
+
+    def test_ast_inventory_treats_equivalent_use_tree_grouping_as_equal(self):
+        separate = "\n".join(
+            [
+                "use std::io::Read;",
+                "use std::io::Seek;",
+                "use std::io::SeekFrom;",
+                "pub fn load() {}",
+            ]
+        )
+        grouped = "\n".join(
+            [
+                "use std::io::{Read, Seek, SeekFrom};",
+                "pub fn load() {}",
+            ]
+        )
+
+        self.assertTrue(rust_ast_inventories_equivalent(separate, grouped))
+
+    def test_ast_inventory_covers_nested_and_associated_rust_items(self):
+        source = "\n".join(
+            [
+                "pub const LIMIT: usize = 4;",
+                "pub static READY: bool = true;",
+                "pub trait Worker {",
+                "    type Output;",
+                "    const ID: u32;",
+                "    fn run(&self) -> Self::Output;",
+                "}",
+                "pub struct Job;",
+                "impl Worker for Job {",
+                "    type Output = i32;",
+                "    const ID: u32 = 7;",
+                "    fn run(&self) -> i32 { 1 }",
+                "}",
+                "extern \"C\" { fn foreign_run(value: i32) -> i32; }",
+                "macro_rules! make_job { () => { Job }; }",
+                "pub mod nested {",
+                "    pub enum Mode { Fast, Slow }",
+                "    pub fn execute() {}",
+                "}",
+            ]
+        )
+
+        inventory = build_rust_ast_inventory(source)
+        identities = {
+            (item.item_type, item.scope, item.name)
+            for item in inventory
+        }
+
+        self.assertIn(("TraitType", "Worker", "Output"), identities)
+        self.assertIn(("TraitConst", "Worker", "ID"), identities)
+        self.assertIn(("TraitMethod", "Worker", "run"), identities)
+        self.assertIn(("ImplType", "Worker for Job", "Output"), identities)
+        self.assertIn(("ImplConst", "Worker for Job", "ID"), identities)
+        self.assertIn(("ImplMethod", "Worker for Job", "run"), identities)
+        self.assertIn(("ForeignFunction", 'extern "C"', "foreign_run"), identities)
+        self.assertIn(("Enum", "nested", "Mode"), identities)
+        self.assertIn(("Function", "nested", "execute"), identities)
+
+        reformatted = source.replace("pub struct Job;", "/// ignored docs\npub struct Job;")
+        self.assertTrue(rust_ast_inventories_equivalent(source, reformatted))
+
+    def test_struct_canonical_form_ignores_formatting_and_trailing_commas(self):
+        compact = split_rust_top_level_items_structural(
+            "pub struct Material { pub value: i32 }"
+        )
+        formatted = split_rust_top_level_items_structural(
+            "\n".join(
+                [
+                    "pub struct Material {",
+                    "    pub value: i32,",
+                    "}",
+                ]
+            )
+        )
+
+        self.assertIsNotNone(compact)
+        self.assertIsNotNone(formatted)
+        self.assertEqual(compact[0].canonical, formatted[0].canonical)
+
+    def test_ast_top_level_items_are_text_preserving_slices(self):
+        code = "\n".join(
+            [
+                "//! module docs",
+                "#![allow(dead_code)]",
+                "#[cfg(feature = \"std\")]",
+                "pub use crate::prelude::*;",
+                "/// Foo docs",
+                "#[cfg_attr(feature = \"serde\", derive(serde::Serialize))]",
+                "pub struct Foo<T> { value: T }",
+                "impl<T> Foo<T>",
+                "where",
+                "    T: Clone,",
+                "{",
+                "    pub fn cloned(&self) -> T { self.value.clone() }",
+                "}",
+                "macro_rules! make_foo { () => { Foo { value: 1 } }; }",
+                "pub fn run() -> i32 { 1 }",
+            ]
+        )
+
+        items = split_rust_top_level_items_structural(code)
+
+        self.assertIsNotNone(items)
+        self.assertEqual([item.item_type for item in items], ["Use", "Struct", "Impl", "Macro", "Function"])
+        self.assertIn("prelude", items[0].name)
+        self.assertEqual(items[1].name, "Foo")
+        self.assertIn("Foo", items[2].name)
+        self.assertEqual(items[4].name, "run")
+        self.assertIn("#[cfg(feature = \"std\")]\npub use crate::prelude::*;", items[0].code)
+        self.assertIn("/// Foo docs", items[1].code)
+        self.assertIn("#[cfg_attr(feature = \"serde\", derive(serde::Serialize))]", items[1].code)
+        self.assertIn("where\n    T: Clone", items[2].code)
+        self.assertIn("macro_rules! make_foo", items[3].code)
+
     def test_ast_split_handles_common_top_level_rust_items(self):
         code = "\n".join(
             [

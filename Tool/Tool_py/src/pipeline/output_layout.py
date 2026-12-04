@@ -11,6 +11,8 @@ STATE_FILES = {
     "source_runtime_status.json",
     "source_runtime_pass_cache.json",
     "repair_records.json",
+    "retired_functions.json",
+    "executable_entrypoint.json",
 }
 
 METRIC_FILES = {

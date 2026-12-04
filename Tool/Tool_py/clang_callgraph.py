@@ -3,6 +3,7 @@
 import copy
 from pprint import pprint
 import re
+import shlex
 import subprocess
 import glob
 from clang.cindex import Config, CursorKind, Index, CompilationDatabase
@@ -10,7 +11,20 @@ from collections import OrderedDict, defaultdict, deque
 import sys
 import json
 import os
+import hashlib
 from utils import find_elements
+try:
+    from pipeline.function_identity import (
+        function_ref_name,
+        function_ref_owner,
+        make_function_ref,
+    )
+except ModuleNotFoundError:
+    from src.pipeline.function_identity import (
+        function_ref_name,
+        function_ref_owner,
+        make_function_ref,
+    )
 
 try:
     import yaml
@@ -89,6 +103,10 @@ REFERENCEGRAPH = defaultdict(set)
 FULLNAMES = defaultdict(set)
 FILE_FUNCTIONS = defaultdict(set)
 DEFINED_SIGNATURES = set()
+SOURCE_ID_BY_PATH = {}
+SIGNATURE_ENTITY_KEYS = defaultdict(set)
+ENTITY_DEFINITIONS = defaultdict(set)
+AMBIGUOUS_CALLGRAPH_REFERENCES = set()
 
 FUNCTION_CURSOR_KINDS = {
     CursorKind.FUNCTION_DECL,
@@ -103,6 +121,19 @@ REFERENCE_CURSOR_KINDS = {
 }
 
 
+def _clear_callgraph_state():
+    CALLGRAPH.clear()
+    CALLGRAPH_SEEN.clear()
+    DIRECT_CALLGRAPH.clear()
+    REFERENCEGRAPH.clear()
+    FULLNAMES.clear()
+    FILE_FUNCTIONS.clear()
+    DEFINED_SIGNATURES.clear()
+    SIGNATURE_ENTITY_KEYS.clear()
+    ENTITY_DEFINITIONS.clear()
+    AMBIGUOUS_CALLGRAPH_REFERENCES.clear()
+
+
 def _safe_kind(cursor):
     try:
         return cursor.kind
@@ -115,6 +146,13 @@ def _safe_children(cursor):
         return list(cursor.get_children())
     except ValueError:
         return []
+
+
+def _safe_is_definition(cursor):
+    try:
+        return bool(cursor.is_definition())
+    except (AttributeError, ValueError):
+        return False
 
 
 def get_diag_info(diag):
@@ -155,6 +193,50 @@ def fully_qualified_pretty(c):
         return c.displayname
 
 
+def _cursor_file_path(cursor):
+    try:
+        file_obj = cursor.location.file
+        if file_obj and file_obj.name:
+            return os.path.abspath(file_obj.name)
+    except (AttributeError, ValueError):
+        pass
+    return ''
+
+
+def _cursor_signature(cursor, owner_path=''):
+    """Return a graph signature whose prefix is the owning compile unit."""
+    if isinstance(cursor, str):
+        return cursor
+    display = fully_qualified_pretty(cursor)
+    if not display:
+        return ''
+    path = os.path.abspath(owner_path) if owner_path else _cursor_file_path(cursor)
+    return f"{path}::{display}" if path else display
+
+
+def _cursor_entity_key(cursor):
+    """Return Clang's declaration identity, with a deterministic fallback."""
+    try:
+        usr = cursor.get_usr()
+    except (AttributeError, ValueError):
+        usr = ''
+    if usr:
+        return f"usr:{usr}"
+    path = _cursor_file_path(cursor)
+    return f"fallback:{path}::{fully_qualified_pretty(cursor)}"
+
+
+def _register_cursor_identity(cursor, signature, *, is_definition=False):
+    if cursor is None or not signature:
+        return
+    entity_key = _cursor_entity_key(cursor)
+    if not entity_key:
+        return
+    SIGNATURE_ENTITY_KEYS[signature].add(entity_key)
+    if is_definition:
+        ENTITY_DEFINITIONS[entity_key].add(signature)
+
+
 def _signature_suffix(signature):
     if not signature:
         return ''
@@ -168,39 +250,33 @@ def _signature_file_path(signature):
     token = str(signature or '').strip()
     if '::' not in token:
         return ''
-    return token.rsplit('::', 1)[0]
+    return token.split('::', 1)[0]
 
 
-def _is_test_signature(signature):
-    path = _signature_file_path(signature).lower()
-    return '/test/' in path or '/tests/' in path
+def _source_id_for_path(file_path):
+    abs_path = os.path.abspath(file_path)
+    mapped = SOURCE_ID_BY_PATH.get(abs_path)
+    if mapped:
+        return mapped
+    stem = os.path.splitext(os.path.basename(abs_path))[0]
+    same_stem_paths = {
+        os.path.abspath(path)
+        for path in FILE_FUNCTIONS
+        if os.path.splitext(os.path.basename(path))[0] == stem
+    }
+    if len(same_stem_paths) <= 1:
+        return stem
+    digest = hashlib.sha256(abs_path.encode('utf-8')).hexdigest()[:10]
+    return f"{stem}__{digest}"
 
 
-def _choose_best_definition(signature, candidates):
-    unique_candidates = []
-    seen = set()
-    for candidate in candidates:
-        if candidate and candidate not in seen:
-            seen.add(candidate)
-            unique_candidates.append(candidate)
-
-    if not unique_candidates:
-        return ''
-    if len(unique_candidates) == 1:
-        return unique_candidates[0]
-
-    signature_is_test = _is_test_signature(signature)
-
-    def rank(candidate):
-        candidate_is_test = _is_test_signature(candidate)
-        return (
-            1 if candidate_is_test and not signature_is_test else 0,
-            0 if (signature_is_test and not candidate_is_test) else 1,
-            len(CALLGRAPH.get(candidate, [])),
-            candidate,
-        )
-
-    return sorted(unique_candidates, key=rank)[0]
+def _signature_function_ref(signature):
+    name = extract_function_names(signature)
+    file_path = _signature_file_path(signature)
+    if not name or not file_path:
+        return name or ''
+    owner = _source_id_for_path(file_path)
+    return make_function_ref(owner, name)
 
 
 def _resolve_to_definition_signature(signature):
@@ -211,17 +287,37 @@ def _resolve_to_definition_signature(signature):
     if token in DEFINED_SIGNATURES:
         return token
 
+    entity_candidates = set()
+    for entity_key in SIGNATURE_ENTITY_KEYS.get(token, set()):
+        entity_candidates.update(ENTITY_DEFINITIONS.get(entity_key, set()))
+    if len(entity_candidates) == 1:
+        return next(iter(entity_candidates))
+    if len(entity_candidates) > 1:
+        token_path = _signature_file_path(token)
+        same_owner = [
+            candidate
+            for candidate in entity_candidates
+            if _signature_file_path(candidate) == token_path
+        ]
+        if len(same_owner) == 1:
+            return same_owner[0]
+        AMBIGUOUS_CALLGRAPH_REFERENCES.add(token)
+        return token
+
     suffix = _signature_suffix(token)
     func_name = extract_function_names(token)
 
     exact_candidates = [candidate for candidate in DEFINED_SIGNATURES if _signature_suffix(candidate) == suffix]
-    if exact_candidates:
-        return _choose_best_definition(token, exact_candidates)
+    if len(exact_candidates) == 1:
+        return exact_candidates[0]
+    if len(exact_candidates) > 1:
+        AMBIGUOUS_CALLGRAPH_REFERENCES.add(token)
+        return token
 
     if func_name:
         name_candidates = [candidate for candidate in DEFINED_SIGNATURES if extract_function_names(candidate) == func_name]
-        if name_candidates:
-            return _choose_best_definition(token, name_candidates)
+        if len(name_candidates) == 1:
+            return name_candidates[0]
 
     return token
 
@@ -287,9 +383,28 @@ def _is_function_cursor(node):
     return _safe_kind(node) in FUNCTION_CURSOR_KINDS
 
 
-def _add_callgraph_edge(cur_fun, callee, edge_kind="call"):
-    caller_name = fully_qualified_pretty(cur_fun)
-    callee_name = fully_qualified_pretty(callee)
+def _add_callgraph_edge(cur_fun, callee, edge_kind="call", translation_unit_path=''):
+    caller_name = _cursor_signature(cur_fun, translation_unit_path)
+    caller_is_definition = _safe_is_definition(cur_fun)
+    _register_cursor_identity(cur_fun, caller_name, is_definition=caller_is_definition)
+
+    callee_definition = None
+    try:
+        callee_definition = callee.get_definition()
+    except (AttributeError, ValueError):
+        pass
+    if not _safe_is_definition(callee_definition):
+        callee_definition = None
+    resolved_callee = callee_definition or callee
+    callee_name = _cursor_signature(
+        resolved_callee,
+        translation_unit_path if callee_definition is not None else '',
+    )
+    _register_cursor_identity(
+        resolved_callee,
+        callee_name,
+        is_definition=callee_definition is not None,
+    )
     if not caller_name or not callee_name or caller_name == callee_name:
         return
 
@@ -304,7 +419,14 @@ def _add_callgraph_edge(cur_fun, callee, edge_kind="call"):
     CALLGRAPH[caller_name].append(callee_name)
 
 
-def _record_function_reference(cur_fun, node, xfiles, xprefs, edge_kind="call"):
+def _record_function_reference(
+    cur_fun,
+    node,
+    xfiles,
+    xprefs,
+    edge_kind="call",
+    translation_unit_path='',
+):
     if cur_fun is None:
         return
     referenced = getattr(node, 'referenced', None)
@@ -314,14 +436,33 @@ def _record_function_reference(cur_fun, node, xfiles, xprefs, edge_kind="call"):
         return
     if is_excluded(referenced, xfiles, xprefs):
         return
-    _add_callgraph_edge(cur_fun, referenced, edge_kind=edge_kind)
+    _add_callgraph_edge(
+        cur_fun,
+        referenced,
+        edge_kind=edge_kind,
+        translation_unit_path=translation_unit_path,
+    )
 
 
-def show_info(node, xfiles, xprefs, cur_fun=None, suppress_reference_capture=False):
+def show_info(
+    node,
+    xfiles,
+    xprefs,
+    cur_fun=None,
+    suppress_reference_capture=False,
+    translation_unit_path='',
+):
     kind = _safe_kind(node)
     if kind is None:
         for c in _safe_children(node):
-            show_info(c, xfiles, xprefs, cur_fun, suppress_reference_capture=suppress_reference_capture)
+            show_info(
+                c,
+                xfiles,
+                xprefs,
+                cur_fun,
+                suppress_reference_capture=suppress_reference_capture,
+                translation_unit_path=translation_unit_path,
+            )
         return
 
     if kind == CursorKind.FUNCTION_TEMPLATE:
@@ -329,23 +470,38 @@ def show_info(node, xfiles, xprefs, cur_fun=None, suppress_reference_capture=Fal
             # 检查是否是函数定义（不是声明）
             if node.is_definition():
                 cur_fun = node
-                DEFINED_SIGNATURES.add(fully_qualified_pretty(cur_fun))
+                signature = _cursor_signature(cur_fun, translation_unit_path)
+                DEFINED_SIGNATURES.add(signature)
+                _register_cursor_identity(cur_fun, signature, is_definition=True)
                 FULLNAMES[fully_qualified(cur_fun)].add(
-                    fully_qualified_pretty(cur_fun))
-                FILE_FUNCTIONS[node.location.file.name].add(fully_qualified_pretty(cur_fun))
+                    signature)
+                owner_path = translation_unit_path or _cursor_file_path(cur_fun)
+                if owner_path:
+                    FILE_FUNCTIONS[os.path.abspath(owner_path)].add(signature)
 
     if kind == CursorKind.CXX_METHOD or kind == CursorKind.FUNCTION_DECL:
         if not is_excluded(node, xfiles, xprefs):
             # 检查是否是函数定义（不是声明）
             if node.is_definition():
                 cur_fun = node
-                DEFINED_SIGNATURES.add(fully_qualified_pretty(cur_fun))
+                signature = _cursor_signature(cur_fun, translation_unit_path)
+                DEFINED_SIGNATURES.add(signature)
+                _register_cursor_identity(cur_fun, signature, is_definition=True)
                 FULLNAMES[fully_qualified(cur_fun)].add(
-                    fully_qualified_pretty(cur_fun))
-                FILE_FUNCTIONS[node.location.file.name].add(fully_qualified_pretty(cur_fun))
+                    signature)
+                owner_path = translation_unit_path or _cursor_file_path(cur_fun)
+                if owner_path:
+                    FILE_FUNCTIONS[os.path.abspath(owner_path)].add(signature)
 
     if kind == CursorKind.CALL_EXPR:
-        _record_function_reference(cur_fun, node, xfiles, xprefs, edge_kind="call")
+        _record_function_reference(
+            cur_fun,
+            node,
+            xfiles,
+            xprefs,
+            edge_kind="call",
+            translation_unit_path=translation_unit_path,
+        )
 
         children = _safe_children(node)
         for idx, c in enumerate(children):
@@ -355,22 +511,30 @@ def show_info(node, xfiles, xprefs, cur_fun=None, suppress_reference_capture=Fal
                 xprefs,
                 cur_fun,
                 suppress_reference_capture=(idx == 0),
+                translation_unit_path=translation_unit_path,
             )
         return
 
     if kind in REFERENCE_CURSOR_KINDS and not suppress_reference_capture:
-        _record_function_reference(cur_fun, node, xfiles, xprefs, edge_kind="reference")
+        _record_function_reference(
+            cur_fun,
+            node,
+            xfiles,
+            xprefs,
+            edge_kind="reference",
+            translation_unit_path=translation_unit_path,
+        )
 
     for c in _safe_children(node):
-        show_info(c, xfiles, xprefs, cur_fun)
+        show_info(c, xfiles, xprefs, cur_fun, translation_unit_path=translation_unit_path)
 
 
 def build_reference_dependency_map():
     dependencies = defaultdict(list)
 
     for caller_func_signature, referenced_funcs in REFERENCEGRAPH.items():
-        caller_name = extract_function_names(caller_func_signature)
-        if not caller_name:
+        caller_ref = _signature_function_ref(caller_func_signature)
+        if not caller_ref:
             continue
 
         direct_calls = DIRECT_CALLGRAPH.get(caller_func_signature, set())
@@ -378,13 +542,28 @@ def build_reference_dependency_map():
         for callee_signature in referenced_funcs:
             if callee_signature in direct_calls:
                 continue
-            callee_name = extract_function_names(callee_signature)
-            if not callee_name or callee_name == caller_name or callee_name in seen:
+            callee_ref = _signature_function_ref(callee_signature)
+            if not callee_ref or callee_ref == caller_ref or callee_ref in seen:
                 continue
-            seen.add(callee_name)
-            dependencies[caller_name].append(callee_name)
+            seen.add(callee_ref)
+            dependencies[caller_ref].append(callee_ref)
 
     return dependencies
+
+
+def qualify_signature_graph(graph):
+    """Convert Clang signatures into stable owner-qualified function refs."""
+    qualified = defaultdict(set)
+    for caller_signature, callees in graph.items():
+        caller_ref = _signature_function_ref(caller_signature)
+        if not caller_ref:
+            continue
+        for callee_signature in callees:
+            callee_ref = _signature_function_ref(callee_signature)
+            if callee_ref and callee_ref != caller_ref:
+                qualified[caller_ref].add(callee_ref)
+        qualified.setdefault(caller_ref, set())
+    return {key: sorted(values) for key, values in qualified.items()}
 
 
 def pretty_print(n):
@@ -488,6 +667,97 @@ def keep_arg(x) -> bool:
     return keep_this
 
 
+_CLANG_PARSE_OPTIONS_WITH_VALUE = {
+    "-D",
+    "-I",
+    "-U",
+    "-idirafter",
+    "-imacros",
+    "-include",
+    "-iprefix",
+    "-iquote",
+    "-isysroot",
+    "-isystem",
+    "-iwithprefix",
+    "-iwithprefixbefore",
+    "-std",
+    "--sysroot",
+    "-x",
+}
+_CLANG_PARSE_PATH_OPTIONS = {
+    "-I",
+    "-idirafter",
+    "-imacros",
+    "-include",
+    "-iquote",
+    "-isysroot",
+    "-isystem",
+    "--sysroot",
+}
+_CLANG_PARSE_EXACT_FLAGS = {
+    "-ansi",
+    "-nostdinc",
+    "-nostdinc++",
+    "-nostdlibinc",
+    "-pedantic",
+    "-pedantic-errors",
+    "-pthread",
+    "-undef",
+}
+_CLANG_PARSE_PREFIXES = (
+    "-D",
+    "-I",
+    "-U",
+    "-f",
+    "-m",
+    "-std=",
+    "--sysroot=",
+)
+
+
+def extract_clang_parse_arguments(entry):
+    """Keep parse-relevant compiler argv without losing split option values."""
+    arguments = entry.get("arguments")
+    if isinstance(arguments, list):
+        tokens = [str(value) for value in arguments]
+    else:
+        try:
+            tokens = shlex.split(str(entry.get("command", "") or ""))
+        except ValueError:
+            tokens = str(entry.get("command", "") or "").split()
+
+    directory = os.path.abspath(str(entry.get("directory", "") or "."))
+    retained = []
+    index = 1 if tokens and not tokens[0].startswith("-") else 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token in _CLANG_PARSE_OPTIONS_WITH_VALUE and index + 1 < len(tokens):
+            value = tokens[index + 1]
+            if token in _CLANG_PARSE_PATH_OPTIONS:
+                value = _absolute_compile_path(value, directory)
+            retained.extend([token, value])
+            index += 2
+            continue
+        if token in _CLANG_PARSE_EXACT_FLAGS or token.startswith(_CLANG_PARSE_PREFIXES):
+            retained.append(_normalize_combined_parse_option(token, directory))
+        index += 1
+    return retained
+
+
+def _absolute_compile_path(value, directory):
+    path = str(value)
+    if not path or os.path.isabs(path):
+        return path
+    return os.path.abspath(os.path.join(directory, path))
+
+
+def _normalize_combined_parse_option(token, directory):
+    for prefix in ("-I", "--sysroot="):
+        if token.startswith(prefix) and len(token) > len(prefix):
+            return prefix + _absolute_compile_path(token[len(prefix):], directory)
+    return token
+
+
 def get_system_include_paths():
     cmd = ['gcc', '-E', '-Wp,-v', '-']
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, stdout=subprocess.PIPE)
@@ -517,10 +787,7 @@ def analyze_source_files(cfg):
 
         index = Index.create()
 
-        c = system_include_paths + [
-            x for x in cmd.get('command','').split()
-            if keep_arg(x)
-        ] + cfg['clang_args']
+        c = system_include_paths + extract_clang_parse_arguments(cmd) + cfg['clang_args']
         try:
             tu = index.parse(source_file, c)
         except Exception as exc:
@@ -536,7 +803,12 @@ def analyze_source_files(cfg):
                 pprint(('diags', list(map(get_diag_info, tu.diagnostics))))
                 exit(1)
                 return
-        show_info(tu.cursor, cfg['excluded_paths'], cfg['excluded_prefixes'])
+        show_info(
+            tu.cursor,
+            cfg['excluded_paths'],
+            cfg['excluded_prefixes'],
+            translation_unit_path=os.path.abspath(source_file),
+        )
 
 
 
@@ -583,12 +855,24 @@ def get_c_filenames(directory):
     print(c_filenames)
     return c_filenames
 
+def _excluded_source_subtree(root, source_root, *, is_test=False):
+    """Apply generated/test subtree exclusions relative to the configured root."""
+    try:
+        relative = os.path.relpath(os.path.abspath(root), os.path.abspath(source_root))
+    except ValueError:
+        return True
+    parts = () if relative == os.curdir else tuple(relative.split(os.sep))
+    return (
+        'Output' in parts
+        or 'build' in parts
+        or ('test' in parts and not is_test)
+    )
+
+
 def get_c_filepaths(directory_path, is_test=False):
     c_filepaths = []
     for root, dirs, files in os.walk(directory_path):
-        abs_root = os.path.abspath(root)
-        path_parts = abs_root.split(os.sep)
-        if 'Output' in path_parts or 'build' in path_parts or ('test' in path_parts and not is_test):
+        if _excluded_source_subtree(root, directory_path, is_test=is_test):
             continue
 
         for filename in files:
@@ -607,9 +891,7 @@ def get_c_filepaths(directory_path, is_test=False):
     # 检查所有.h文件，添加没有对应.c文件的
     additional_h_files = []
     for root, dirs, files in os.walk(directory_path):
-        abs_root = os.path.abspath(root)
-        path_parts = abs_root.split(os.sep)
-        if 'Output' in path_parts or 'build' in path_parts or ('test' in path_parts and not is_test):
+        if _excluded_source_subtree(root, directory_path, is_test=is_test):
             continue
             
         for filename in files:
@@ -633,13 +915,28 @@ def get_path_suffix(file_path, depth=2):
     return file_path
 
 
-def get_c_functions_name(c_path, unprocess_path, compile_commands_path, is_test=False):
+def get_c_functions_name(
+    c_path,
+    unprocess_path,
+    compile_commands_path,
+    is_test=False,
+    source_id_map=None,
+):
     #找到文件夹下的所有的.c文件
     # filenames = get_c_filenames("/home/mins01/project/c-algorithms/src")
     # #将文件的所有函数合成json格式
     cfg = read_args(sys.argv)
     cfg['db'] = compile_commands_path
     load_config_file(cfg)
+    _clear_callgraph_state()
+    SOURCE_ID_BY_PATH.clear()
+    if source_id_map is not None:
+        SOURCE_ID_BY_PATH.update(
+            {
+                os.path.abspath(path): source_id
+                for path, source_id in source_id_map.items()
+            }
+        )
     analyze_source_files(cfg)
     if c_path != '':
         filepaths = get_c_filepaths(c_path, is_test)
@@ -650,14 +947,6 @@ def get_c_functions_name(c_path, unprocess_path, compile_commands_path, is_test=
     print("filepaths: ", filepaths)
     
     results = []
-    collected_functions = set()
-    
-    # 构建文件基础名到路径的映射
-    filepath_basename_map = {}
-    for file in filepaths:
-        basename = os.path.splitext(os.path.basename(file))[0]
-        filepath_basename_map[basename] = file
-    
     for file in filepaths:
         # functions_list = list(FILE_FUNCTIONS.get(file, []))
         # 使用路径的最后两个层级作为键
@@ -672,27 +961,11 @@ def get_c_functions_name(c_path, unprocess_path, compile_commands_path, is_test=
                     break
 
 
-        # 检查是否有对应的.h文件中的函数定义
-        basename = os.path.splitext(os.path.basename(file))[0]
-        
-        # 查找对应的.h文件
-        for h_file, h_functions in FILE_FUNCTIONS.items():
-            h_basename = os.path.splitext(os.path.basename(h_file))[0]
-            
-            # 如果.h文件的基础名与.c文件相同
-            if h_basename == basename and h_file.endswith('.h'):
-                # 将.h文件中的函数添加到.c文件的函数列表中
-                h_functions_list = list(h_functions)
-                
-                # 去重：只添加.c文件中没有的函数
-                for h_func in h_functions_list:
-                    if h_func not in functions_list:
-                        functions_list.append(h_func)
-                        # print(f"添加来自 {os.path.basename(h_file)} 的函数 '{h_func}' 到 {os.path.basename(file)}")
-        
         if functions_list:  # 只添加有函数的文件
-            results.append({os.path.basename(file): functions_list})
-            collected_functions.update(functions_list)
+            abs_file = os.path.abspath(file)
+            source_id = SOURCE_ID_BY_PATH.get(abs_file)
+            output_name = f"{source_id}.c" if source_id else os.path.basename(file)
+            results.append({output_name: sorted(set(functions_list))})
     
     # 指定要保存的文件名
     # 使用 json.dump 将数据写入文件
@@ -840,127 +1113,35 @@ def analyze_function_calls(funcs_childs):
     return result
 
 def build_module_dependencies_from_callgraph(include_dirs):
-    """
-    基于函数调用关系构建模块间的依赖关系，作为include_dirs的补充
-    遍历每个模块的函数，检查子函数是否在include依赖范围内，不在则添加依赖
-    测试模块不作为被依赖项
-    """
-    # 构建文件名到模块名的映射
-    module_functions = defaultdict(set)
-    
-    for file_path, functions in FILE_FUNCTIONS.items():
-        # 提取模块名（去掉路径和扩展名）
-        module_name = os.path.splitext(os.path.basename(file_path))[0]
-        # 存储每个模块的函数列表
-        module_functions[module_name].update(functions)
-    
-    # 构建函数完整签名到所有可能模块的映射（处理同名同签名函数）
-    function_signature_to_modules = defaultdict(list)
-    for file_path, functions in FILE_FUNCTIONS.items():
-        module_name = os.path.splitext(os.path.basename(file_path))[0]
-        for func in functions:
-            function_signature_to_modules[func].append(module_name)
-    
-    # 构建简单的函数名到所有可能模块的映射（处理同名函数）
-    function_name_to_modules = defaultdict(list)
-    for module, functions in module_functions.items():
-        for func in functions:
-            func_name = extract_function_names(func)
-            if func_name:
-                function_name_to_modules[func_name].append(module)
-    
-    # 获取模块可访问的所有函数（包括通过include间接访问的）
-    def get_accessible_functions(module_name):
-        accessible_funcs = set()
-        visited = set()
-        
-        def dfs(current_module):
-            if current_module in visited:
-                return
-            visited.add(current_module)
-            
-            # 添加当前模块的函数
-            for func in module_functions.get(current_module, []):
-                func_name = extract_function_names(func)
-                if func_name:
-                    accessible_funcs.add(func_name)
-            
-            # 递归添加include依赖模块的函数
-            for included_module in include_dirs.get(current_module, []):
-                dfs(included_module)
-        
-        dfs(module_name)
-        return accessible_funcs
-    
-    # 为每个模块构建可访问函数集合
-    module_accessible_functions = {}
-    for module_name in include_dirs.keys():
-        module_accessible_functions[module_name] = get_accessible_functions(module_name)
-    
-    # 基于调用关系构建模块依赖
-    enhanced_include_dirs = copy.deepcopy(include_dirs)
-    
-    # *** 关键修改：遍历CALLGRAPH而不是模块函数 ***
-    for caller_func_signature, called_funcs in CALLGRAPH.items():
-        # 确定调用者函数所属的模块列表
-        caller_modules = function_signature_to_modules.get(caller_func_signature, [])
-        if not caller_modules:
+    """Add exact cross-module call edges to the include dependency graph."""
+    enhanced_include_dirs = copy.deepcopy(include_dirs or {})
+
+    for caller_signature, called_signatures in CALLGRAPH.items():
+        caller_ref = _signature_function_ref(caller_signature)
+        caller_module = function_ref_owner(caller_ref)
+        if not caller_module or caller_module not in enhanced_include_dirs:
             continue
-        
-        caller_func_name = extract_function_names(caller_func_signature)
-        if not caller_func_name:
-            continue
-        
-        # 对每个可能的调用者模块进行处理
-        for caller_module in caller_modules:
-            if caller_module not in include_dirs:
+
+        for called_signature in called_signatures:
+            called_ref = _signature_function_ref(called_signature)
+            target_module = function_ref_owner(called_ref)
+            if (
+                not target_module
+                or target_module == caller_module
+                or target_module.startswith('test-')
+                or target_module not in enhanced_include_dirs
+            ):
                 continue
-                
-            # 获取调用者模块可访问的函数
-            accessible_funcs = module_accessible_functions.get(caller_module, set())
-            
-            # 遍历被调用的函数
-            for called_func_cursor in called_funcs:
-                called_func_name = pretty_print(called_func_cursor)
-                called_func_simple = extract_function_names(called_func_name)
-                
-                if not called_func_simple:
-                    continue
-                
-                # *** 关键修改：检查子函数是否在当前模块的可访问函数范围内 ***
-                if called_func_simple in accessible_funcs:
-                    # 函数在可访问范围内，不需要添加新的依赖
-                    continue
-                
-                # *** 关键修改：在全局范围内找到子函数对应的模块，考虑同名函数 ***
-                target_module = None
-                
-                # 获取所有可能包含该函数的模块
-                possible_modules = function_name_to_modules.get(called_func_simple, [])
-                
-                # 如果只有一个模块包含该函数，直接使用
-                if len(possible_modules) == 1:
-                    target_module = possible_modules[0]
-                elif len(possible_modules) > 1:
-                    # 如果有多个模块包含同名函数，优先选择非测试模块
-                    non_test_modules = [m for m in possible_modules if not m.startswith('test-')]
-                    if non_test_modules:
-                        # 如果有非测试模块，选择第一个非测试模块
-                        target_module = non_test_modules[0]
-                    else:
-                        # 如果都是测试模块，跳过（测试模块不作为被依赖项）
-                        continue
-                
-                if target_module and target_module != caller_module:
-                    # 测试模块不作为被依赖项
-                    if target_module.startswith('test-'):
-                        continue
-                    
-                    # 添加依赖关系
-                    if target_module not in enhanced_include_dirs[caller_module]:
-                        enhanced_include_dirs[caller_module].append(target_module)
-                        print(f"添加依赖: {caller_module} -> {target_module} (因为函数 {caller_func_name} 调用了 {called_func_simple})")
-    
+            if target_module in enhanced_include_dirs[caller_module]:
+                continue
+            enhanced_include_dirs[caller_module].append(target_module)
+            print(
+                "添加依赖: "
+                f"{caller_module} -> {target_module} "
+                f"(因为函数 {function_ref_name(caller_ref)} "
+                f"调用了 {function_ref_name(called_ref)})"
+            )
+
     return enhanced_include_dirs
 
 def process_test_and_uncovered_functions(data, data_src, include_dirs, all_file_paths):
@@ -989,6 +1170,12 @@ def process_test_and_uncovered_functions(data, data_src, include_dirs, all_file_
             get_all_funcs(source, include_dirs, data_src, all_funcs)
 
     def func_avaliabe(func, source_name, include_dirs=include_dirs, data=data, data_src=data_src):
+        owner = function_ref_owner(func)
+        func = function_ref_name(func)
+        if owner:
+            if func not in (data.get(owner, []) or data_src.get(owner, []) or []):
+                return False
+            return owner in _collect_reachable_sources(source_name)
         all_funcs = data.get(source_name, []).copy()
         get_all_funcs(source_name, include_dirs, data_src, all_funcs)
         return func in all_funcs
@@ -997,7 +1184,7 @@ def process_test_and_uncovered_functions(data, data_src, include_dirs, all_file_
         file_path = _signature_file_path(signature)
         if not file_path:
             return ''
-        return os.path.splitext(os.path.basename(file_path))[0]
+        return _source_id_for_path(file_path)
 
     reachable_source_cache = {}
 
@@ -1051,30 +1238,25 @@ def process_test_and_uncovered_functions(data, data_src, include_dirs, all_file_
                     funcs_depth[match] = 0
                     get_func_depth(match, [], funcs_depth=funcs_depth)  # 使用空列表而不是 list()
 
-        # 特殊处理 test-utf8-decoder
-        if source_name == 'test-utf8-decoder':
-            result_funcs_depth[source_name] = {'test_decode_chinese': 0}
-            result_funcs_child[source_name] = {'test_decode_chinese': []}
-            continue
-
         for func, depth in funcs_depth.items():
-            if extract_function_names(func) and func_avaliabe(extract_function_names(func), source_name):
+            func_ref = _signature_function_ref(func)
+            if func_ref and func_avaliabe(func_ref, source_name):
                 funcs_child[func] = set()
                 for child in CALLGRAPH[func]:
-                    if extract_function_names(pretty_print(child)) and func_avaliabe(extract_function_names(pretty_print(child)), source_name):
+                    child_ref = _signature_function_ref(pretty_print(child))
+                    if child_ref and func_avaliabe(child_ref, source_name):
                         funcs_child[func].add(pretty_print(child))
         
-        funcs_child = {
-            extract_function_names(k): [extract_function_names(v) for v in vs if extract_function_names(v)]
-            for k, vs in funcs_child.items() if extract_function_names(k)
-        }
+        funcs_child = qualify_signature_graph(funcs_child)
 
-        for func_name, _ in dependencies.items():
-            if func_name in funcs_child:
-                funcs_child[func_name] = list(set(funcs_child[func_name]).union(dependencies[func_name]))
+        for caller_ref, pointer_dependencies in dependencies.items():
+            if caller_ref in funcs_child:
+                funcs_child[caller_ref] = sorted(
+                    set(funcs_child[caller_ref]).union(pointer_dependencies)
+                )
 
         sorted_funcs_depth = analyze_function_calls(funcs_child)
-        sorted_funcs_depth = {(k): v for k, v in sorted_funcs_depth.items() if (k) and func_avaliabe((k), source_name)}
+        sorted_funcs_depth = {k: v for k, v in sorted_funcs_depth.items() if k and func_avaliabe(k, source_name)}
         
         result_funcs_depth[source_name] = sorted_funcs_depth
         result_funcs_child[source_name] = funcs_child
@@ -1103,8 +1285,15 @@ def process_test_and_uncovered_functions(data, data_src, include_dirs, all_file_
 
     # 检查源文件覆盖情况
     print("\n==========================\n")
+    covered_by_source = defaultdict(set)
+    for ref in flattened_sorted_funcs_depth:
+        owner = function_ref_owner(ref)
+        if owner:
+            covered_by_source[owner].add(function_ref_name(ref))
+
     for source_name, value in data_src.items():
-        union_list = find_elements(value, list(flattened_sorted_funcs_depth.keys()))
+        covered_names = covered_by_source.get(source_name, set())
+        union_list = find_elements(value, covered_names)
         difference = list(set(value) - set(union_list))
         if difference:
             print(f"Warning: Source file {source_name} has uncovered functions: {difference}")
@@ -1117,7 +1306,8 @@ def process_test_and_uncovered_functions(data, data_src, include_dirs, all_file_
     updated_include_dirs = copy.deepcopy(include_dirs)
     
     for source_name, value in data_src.items():
-        union_list = find_elements(value, list(flattened_sorted_funcs_depth.keys()))
+        covered_names = covered_by_source.get(source_name, set())
+        union_list = find_elements(value, covered_names)
         difference = list(set(value) - set(union_list))
         if difference == []:
             continue
@@ -1134,23 +1324,24 @@ def process_test_and_uncovered_functions(data, data_src, include_dirs, all_file_
                     get_func_depth(match, [], funcs_depth=funcs_depth)
 
         for func, depth in funcs_depth.items():
-            if extract_function_names(func) and func_avaliabe(extract_function_names(func), source_name, data=data_src):
+            func_ref = _signature_function_ref(func)
+            if func_ref and func_avaliabe(func_ref, source_name, data=data_src):
                 funcs_child[func] = set()
                 for child in CALLGRAPH[func]:
-                    if extract_function_names(pretty_print(child)) and func_avaliabe(extract_function_names(pretty_print(child)), source_name, data=data_src):
+                    child_ref = _signature_function_ref(pretty_print(child))
+                    if child_ref and func_avaliabe(child_ref, source_name, data=data_src):
                         funcs_child[func].add(pretty_print(child))
         
-        funcs_child = {
-            extract_function_names(k): [extract_function_names(v) for v in vs if extract_function_names(v)]
-            for k, vs in funcs_child.items() if extract_function_names(k)
-        }
+        funcs_child = qualify_signature_graph(funcs_child)
 
-        for func_name, _ in dependencies.items():
-            if func_name in funcs_child:
-                funcs_child[func_name] = list(set(funcs_child[func_name]).union(dependencies[func_name]))
+        for caller_ref, pointer_dependencies in dependencies.items():
+            if caller_ref in funcs_child:
+                funcs_child[caller_ref] = sorted(
+                    set(funcs_child[caller_ref]).union(pointer_dependencies)
+                )
 
         sorted_funcs_depth = analyze_function_calls(funcs_child)
-        sorted_funcs_depth = {(k): v for k, v in sorted_funcs_depth.items() if (k) and func_avaliabe((k), source_name, data=data_src)}
+        sorted_funcs_depth = {k: v for k, v in sorted_funcs_depth.items() if k and func_avaliabe(k, source_name, data=data_src)}
         
         result_funcs_depth[test_source_name] = sorted_funcs_depth
         result_funcs_child[test_source_name] = funcs_child
@@ -1163,14 +1354,27 @@ def process_test_and_uncovered_functions(data, data_src, include_dirs, all_file_
 
     return result_funcs_depth, result_funcs_child, all_pointer_funcs, updated_include_dirs
 
-def clang_callgraph(compile_commands_path ,include_dirs = None,all_file_paths = None,has_test=True):
-    CALLGRAPH.clear()
-    CALLGRAPH_SEEN.clear()
-    DIRECT_CALLGRAPH.clear()
-    REFERENCEGRAPH.clear()
-    FULLNAMES.clear()
-    FILE_FUNCTIONS.clear()
-    DEFINED_SIGNATURES.clear()
+def _default_processed_json_dir():
+    return os.path.abspath(os.path.join(os.path.dirname(__file__), os.path.pardir, "func_result"))
+
+
+def clang_callgraph(
+    compile_commands_path,
+    include_dirs=None,
+    all_file_paths=None,
+    has_test=True,
+    processed_json_dir=None,
+    func_result_dir=None,
+    source_id_map=None,
+):
+    _clear_callgraph_state()
+    SOURCE_ID_BY_PATH.clear()
+    SOURCE_ID_BY_PATH.update(
+        {
+            os.path.abspath(path): source_id
+            for path, source_id in (source_id_map or {}).items()
+        }
+    )
 
     if len(sys.argv) < 2:
         print('usage: ' + sys.argv[0] +
@@ -1181,11 +1385,19 @@ def clang_callgraph(compile_commands_path ,include_dirs = None,all_file_paths = 
     load_config_file(cfg)
     analyze_source_files(cfg)
     canonicalize_callgraph_edges()
+    if AMBIGUOUS_CALLGRAPH_REFERENCES:
+        examples = sorted(AMBIGUOUS_CALLGRAPH_REFERENCES)[:5]
+        print(
+            "[CALLGRAPH-AMBIGUOUS] unresolved declarations kept unbound: "
+            + ", ".join(examples)
+        )
 
-    with open('../func_result/new_test_processed.json', 'r') as json_file:
+    processed_dir = os.path.abspath(processed_json_dir or func_result_dir or _default_processed_json_dir())
+
+    with open(os.path.join(processed_dir, 'new_test_processed.json'), 'r') as json_file:
         data = json.load(json_file)[0]
 
-    with open('../func_result/new_src_processed.json', 'r') as json_file:
+    with open(os.path.join(processed_dir, 'new_src_processed.json'), 'r') as json_file:
         data_src = json.load(json_file)[0]
 
 
@@ -1207,7 +1419,9 @@ def clang_callgraph(compile_commands_path ,include_dirs = None,all_file_paths = 
             merged_children = sorted(prev_children.union(set(children)))
             flattened_funcs_child[func_name] = merged_children
             flattened_funcs_child_without_fn_pointer[func_name] = [
-                child for child in merged_children if child not in all_pointer_funcs
+                child
+                for child in merged_children
+                if child not in all_pointer_funcs
             ]
 
 
@@ -1219,14 +1433,17 @@ def clang_callgraph(compile_commands_path ,include_dirs = None,all_file_paths = 
             # 遍历文件中的每个函数
             for func in funcs:
                 # 获取该函数的子函数列表
-                child_funcs = flattened_funcs_child.get(func, [])
+                child_funcs = flattened_funcs_child.get(
+                    make_function_ref(file, func),
+                    [],
+                )
 
                 # 遍历子函数，找到子函数所在的文件
                 for child_func in child_funcs:
                     # 找到子函数所在的文件
-                    for other_file, other_funcs in data_src.items():
-                        if child_func in other_funcs and other_file not in current_deps and other_file != file:
-                            current_deps.add(other_file)
+                    other_file = function_ref_owner(child_func)
+                    if other_file and other_file not in current_deps and other_file != file:
+                        current_deps.add(other_file)
 
             # 更新 include_dirs 的依赖列表
             include_dirs[file] = list(current_deps)
@@ -1241,10 +1458,27 @@ def clang_callgraph(compile_commands_path ,include_dirs = None,all_file_paths = 
         all_childs = set()
         all_childs_without_fn_pointer = set()
         for func in funcs:
-            if func in flattened_funcs_child:
-                all_childs.update(flattened_funcs_child[func])
-            if func in flattened_funcs_child_without_fn_pointer:
-                all_childs_without_fn_pointer.update(flattened_funcs_child_without_fn_pointer[func])
+            function_ref = make_function_ref(file, func)
+            if function_ref in flattened_funcs_child:
+                all_childs.update(flattened_funcs_child[function_ref])
+            if function_ref in flattened_funcs_child_without_fn_pointer:
+                all_childs_without_fn_pointer.update(flattened_funcs_child_without_fn_pointer[function_ref])
+        all_child_owners = {
+            function_ref_owner(ref) for ref in all_childs if function_ref_owner(ref)
+        }
+        all_child_owners_without_fn_pointer = {
+            function_ref_owner(ref)
+            for ref in all_childs_without_fn_pointer
+            if function_ref_owner(ref)
+        }
+        unresolved_child_names = {
+            function_ref_name(ref) for ref in all_childs if not function_ref_owner(ref)
+        }
+        unresolved_child_names_without_fn_pointer = {
+            function_ref_name(ref)
+            for ref in all_childs_without_fn_pointer
+            if not function_ref_owner(ref)
+        }
         excluded_childs = set()
         excluded_childs_without_fn_pointer = set()
         for child in file_childs:
@@ -1253,9 +1487,15 @@ def clang_callgraph(compile_commands_path ,include_dirs = None,all_file_paths = 
             if file.startswith('test-uncovered_'):
                 # 对于 uncovered 文件，保留所有依赖关系
                 continue
-            if set(all_funcs).isdisjoint(set(all_childs)):
+            if (
+                child not in all_child_owners
+                and set(all_funcs).isdisjoint(unresolved_child_names)
+            ):
                 excluded_childs.add(child)
-            if set(all_funcs).isdisjoint(set(all_childs_without_fn_pointer)):
+            if (
+                child not in all_child_owners_without_fn_pointer
+                and set(all_funcs).isdisjoint(unresolved_child_names_without_fn_pointer)
+            ):
                 excluded_childs_without_fn_pointer.add(child)
 
         include_dirs[file] = [child for child in file_childs if child not in excluded_childs]

@@ -6,19 +6,19 @@ import os
 from collections import defaultdict
 
 from clang_callgraph import clang_callgraph
-from merge_c_h import process_compile_commands, process_files
+from merge_c_h import get_last_source_id_map, process_files
 from metrics import calculate_compile_pass_rates, calculate_retry_pass_rates
 from parse_config import read_config, setup_project_directories
 from src.data_manager import DataManager
+from src.pipeline.compile_targets import prepare_compile_target
 
 
-def _write_normalized_compile_commands(compile_commands_path: str, tmp_dir: str) -> str:
-    os.makedirs(tmp_dir, exist_ok=True)
-    normalized_path = os.path.join(tmp_dir, "compile_commands.normalized.json")
-    compile_commands = process_compile_commands(compile_commands_path, write_back=False)
-    with open(normalized_path, "w", encoding="utf-8") as f:
-        json.dump(compile_commands, f, indent=4)
-    return normalized_path
+def _write_normalized_compile_commands(cfg) -> tuple[str, str]:
+    resolution = prepare_compile_target(cfg)
+    return (
+        os.path.join(cfg["Paths"]["tmp_dir"], "compile_commands.normalized.json"),
+        resolution.source_root,
+    )
 
 
 def _extract_target_sources_from_app_log(output_dir: str):
@@ -49,8 +49,12 @@ def recompute_for_config(config_path: str) -> None:
     cfg = read_config(config_path)
     tmp_dir, output_dir, _output_project_path, compile_commands_path, _params, excluded_files = setup_project_directories(cfg)
 
-    normalized_compile_commands_path = _write_normalized_compile_commands(compile_commands_path, tmp_dir)
-    include_dict, all_file_paths = process_files(normalized_compile_commands_path, tmp_dir)
+    normalized_compile_commands_path, source_root = _write_normalized_compile_commands(cfg)
+    include_dict, all_file_paths = process_files(
+        normalized_compile_commands_path,
+        tmp_dir,
+        source_root=source_root,
+    )
 
     test_json_dir = os.path.join(tmp_dir, "test_json")
     src_json_dir = os.path.join(tmp_dir, "src_json")
@@ -73,6 +77,8 @@ def recompute_for_config(config_path: str) -> None:
         include_dict,
         all_file_paths,
         has_test=has_test,
+        func_result_dir=cfg["Paths"]["func_result_dir"],
+        source_id_map=get_last_source_id_map(),
     )
 
     uncovered_test_names = []

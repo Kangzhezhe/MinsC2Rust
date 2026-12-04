@@ -34,9 +34,12 @@ _CONTEXT_WINDOWS: list[tuple[str, int]] = [
     ("claude-3-5-haiku", 200_000),
     ("deepseek-v3.2", 200_000),
     ("deepseek-chat", 200_000),
-    ("deepseek-expert", 60_000)
+    ("deepseek-v4-pro", 200_000),
+    ("deepseek-expert", 200_000),
+    ("deepseek-v4-flash", 200_000),
+    ("deepseek-default", 200_000)
 ]
-_DEFAULT_CONTEXT_WINDOW = 100_000
+_DEFAULT_CONTEXT_WINDOW = 200_000
 
 _logger = get_ccmini_logger()
 
@@ -124,9 +127,9 @@ def should_compact(messages: list[dict], model: str | None = None,
                    last_input_tokens: int | None = None) -> bool:
     """Return True when the conversation should be auto-compacted.
 
-    If *last_input_tokens* (from the API response) is available, use it
-    against a model-aware threshold (matches official ``autoCompact.ts``).
-    Otherwise fall back to the character-based estimate.
+    Compare the latest API input usage with the current message estimate and
+    use the larger value against the model-aware threshold. This prevents a
+    large newly-added tool exchange from being hidden by stale API usage.
     """
     has_valid_usage = (
         isinstance(last_input_tokens, int)
@@ -134,12 +137,16 @@ def should_compact(messages: list[dict], model: str | None = None,
         and bool(model)
     )
     if has_valid_usage:
+        estimated = estimate_tokens(messages)
+        projected = max(last_input_tokens, estimated)
         threshold = _auto_compact_threshold(model)
         _logger.info(
-            f"last_input_tokens={last_input_tokens} "
-            f"(model={model}, threshold={threshold})"
+            f"projected_tokens={projected} "
+            f"(model={model}, threshold={threshold}, "
+            f"last_input_tokens={last_input_tokens}, "
+            f"estimated_tokens={estimated})"
         )
-        return last_input_tokens >= threshold
+        return projected >= threshold
 
     estimated = estimate_tokens(messages)
     fallback_model = model or ""

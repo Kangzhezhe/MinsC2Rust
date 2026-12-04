@@ -9,6 +9,7 @@ sys.path.insert(0, str(TOOL_ROOT))
 sys.path.insert(0, str(SRC_ROOT))
 
 from pipeline.translation_scheduler import TranslationScheduler
+from pipeline.function_identity import make_function_ref, function_ref_name, function_ref_owner
 
 
 class _DataManager:
@@ -18,6 +19,9 @@ class _DataManager:
     def get_include_indices(self, source_name):
         return []
 
+    def get_content(self, func_name, **kwargs):
+        return f"int {func_name}(void) {{ return 1; }}", "", 0
+
 
 class _ScopedDataManager:
     def __init__(self, owners):
@@ -25,6 +29,10 @@ class _ScopedDataManager:
         self.all_pointer_funcs = set()
 
     def get_source_name_by_func_name(self, func_name, **kwargs):
+        encoded_owner = function_ref_owner(func_name)
+        if encoded_owner:
+            return encoded_owner
+        func_name = function_ref_name(func_name)
         if kwargs.get("respect_scope"):
             return self.owners.get(func_name, "")
         return self.owners.get(func_name, "")
@@ -40,6 +48,10 @@ class _SplitScopeDataManager:
         self.all_pointer_funcs = set(pointer_funcs or [])
 
     def get_source_name_by_func_name(self, func_name, **kwargs):
+        encoded_owner = function_ref_owner(func_name)
+        if encoded_owner:
+            return encoded_owner
+        func_name = function_ref_name(func_name)
         if kwargs.get("respect_scope"):
             return self.scoped_owners.get(func_name, "")
         return self.global_owners.get(func_name, "")
@@ -88,7 +100,7 @@ def _base_process_scheduler():
     scheduler.processed = []
 
     def process_func(**kwargs):
-        func_name = kwargs["func_name"]
+        func_name = function_ref_name(kwargs["func_name"])
         scheduler.processed.append(func_name)
         owner = scheduler.data_manager.get_source_name_by_func_name(
             func_name,
@@ -117,6 +129,21 @@ def _scheduler():
 
 
 class TranslationSchedulerTest(unittest.TestCase):
+    def test_cycle_component_prompt_requires_complete_peer_implementations(self):
+        scheduler = _scheduler()
+        note = scheduler._build_cycle_stub_prompt_note(
+            test_source_name="test_src",
+            source_name="src",
+            cycle_peers=["leaf_a", "leaf_b"],
+            results={},
+        )
+
+        self.assertIn("强连通分量", note)
+        self.assertIn("int leaf_a(void)", note)
+        self.assertIn("int leaf_b(void)", note)
+        self.assertNotIn("cycle placeholder", note)
+        self.assertNotIn("unimplemented!(", note)
+
     def test_find_blocked_cycle_group_returns_ordered_cycle_members(self):
         group = TranslationScheduler._find_blocked_cycle_group(
             next_pending=[("a", 1), ("b", 2), ("c", 3), ("d", 4)],
@@ -225,6 +252,86 @@ class TranslationSchedulerTest(unittest.TestCase):
         self.assertIn("leaf", results.get("src", {}))
         self.assertNotIn("root", errors.get("test_src", {}))
 
+    def test_canonical_parent_and_bare_self_hint_do_not_form_dependency(self):
+        scheduler = _base_process_scheduler()
+        parent_ref = make_function_ref("test_src", "root")
+        scheduler.data_manager = _ScopedDataManager(
+            {parent_ref: "test_src", "root": "test_src"}
+        )
+        scheduler.funcs_childs = {"test_src": {parent_ref: []}}
+        scheduler.heuristic_test_dep_extraction = True
+        scheduler._extract_direct_callees_from_c_body = (
+            lambda test_source_name, func_name: ["root"]
+        )
+
+        unfinished = scheduler._collect_unfinished_direct_callees(
+            test_source_name="test_src",
+            func_name=parent_ref,
+            results={},
+            all_error_funcs_content={},
+        )
+
+        self.assertEqual(unfinished, [])
+
+    def test_same_function_name_in_different_owners_remains_dependency(self):
+        scheduler = _base_process_scheduler()
+        parent_ref = make_function_ref("test_src", "shared")
+        child_ref = make_function_ref("src", "shared")
+        scheduler.data_manager = _ScopedDataManager(
+            {parent_ref: "test_src", child_ref: "src"}
+        )
+        scheduler.funcs_childs = {"test_src": {parent_ref: [child_ref]}}
+
+        unfinished = scheduler._collect_unfinished_direct_callees(
+            test_source_name="test_src",
+            func_name=parent_ref,
+            results={},
+            all_error_funcs_content={},
+        )
+
+        self.assertEqual(unfinished, [child_ref])
+
+    def test_graph_children_merge_bare_and_canonical_parent_aliases(self):
+        scheduler = _base_process_scheduler()
+        parent_ref = make_function_ref("test_src", "root")
+        scheduler.data_manager = _ScopedDataManager(
+            {"root": "test_src", "leaf_a": "src", "leaf_b": "src"}
+        )
+        funcs_child = {
+            "root": ["leaf_a"],
+            parent_ref: ["leaf_b", "leaf_a"],
+        }
+
+        children = scheduler._graph_children_for_func(
+            "test_src",
+            funcs_child,
+            parent_ref,
+        )
+
+        self.assertEqual(children, ["leaf_a", "leaf_b"])
+
+    def test_heuristic_bare_alias_does_not_duplicate_graph_dependency(self):
+        scheduler = _base_process_scheduler()
+        parent_ref = make_function_ref("test_src", "root")
+        child_ref = make_function_ref("src", "leaf")
+        scheduler.data_manager = _ScopedDataManager(
+            {parent_ref: "test_src", child_ref: "src", "leaf": "src"}
+        )
+        scheduler.funcs_childs = {"test_src": {parent_ref: [child_ref]}}
+        scheduler.heuristic_test_dep_extraction = True
+        scheduler._extract_direct_callees_from_c_body = (
+            lambda test_source_name, func_name: ["leaf"]
+        )
+
+        unfinished = scheduler._collect_unfinished_direct_callees(
+            test_source_name="test_src",
+            func_name=parent_ref,
+            results={},
+            all_error_funcs_content={},
+        )
+
+        self.assertEqual(unfinished, [child_ref])
+
     def test_process_source_does_not_add_out_of_scope_dependency(self):
         scheduler = _base_process_scheduler()
         scheduler.data_manager = _ScopedDataManager({"root": "test_src"})
@@ -307,6 +414,33 @@ class TranslationSchedulerTest(unittest.TestCase):
         self.assertEqual(scheduler.processed, [])
         self.assertIn("root", errors.get("test_src", {}))
         self.assertIn("leaf", errors["test_src"]["root"])
+
+    def test_blocked_fast_fail_preserves_existing_specific_error(self):
+        scheduler = _base_process_scheduler()
+        scheduler.data_manager = _SplitScopeDataManager(
+            scoped_owners={"root": "test_src"},
+            global_owners={"root": "test_src", "leaf": "src"},
+            pointer_funcs={"leaf"},
+        )
+        scheduler.funcs_childs = {"test_src": {"root": ["leaf"]}}
+        errors = {"test_src": {"root": "specific module commit failure"}}
+
+        scheduler.process_test_source(
+            test_source_name="test_src",
+            funcs_depth={"root": 0},
+            results={},
+            all_error_funcs_content=errors,
+            once_retry_count_dict={},
+        )
+
+        self.assertEqual(errors["test_src"]["root"], "specific module commit failure")
+        self.assertTrue(
+            any(
+                "[BLOCKED-DEPS-PRESERVE-ERROR] test_src:root" in message
+                for message in scheduler.logger.messages
+            ),
+            scheduler.logger.messages,
+        )
 
     def test_cycle_probe_budget_is_fixed_for_source(self):
         scheduler = _base_process_scheduler()

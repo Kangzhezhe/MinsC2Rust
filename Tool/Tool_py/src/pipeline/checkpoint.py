@@ -2,11 +2,14 @@
 
 import json
 import os
+import hashlib
+import tempfile
 from collections import defaultdict
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, DefaultDict, Dict, List, Optional
 
-from .output_layout import artifact_path, ensure_output_subdirs, resolve_existing_artifact
+from .output_layout import artifact_path, ensure_output_subdirs, resolve_existing_artifact, state_dir
 from .stats import PipelineStats
 from utils import is_rust_snippet_brace_balanced
 
@@ -24,6 +27,12 @@ class CheckpointState:
     source_runtime_pass_cache: Dict[str, Any] = field(default_factory=dict)
     repair_records: DefaultDict[str, List[Dict[str, Any]]] = field(default_factory=lambda: defaultdict(list))
     dependency_overrides: Dict[str, str] = field(default_factory=dict)
+    module_sources: Dict[str, str] = field(default_factory=dict)
+    module_revision: Dict[str, Any] = field(default_factory=dict)
+    cargo_manifest_sections: Dict[str, Any] = field(default_factory=dict)
+    retired_functions: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    executable_entrypoint: Dict[str, Any] = field(default_factory=dict)
+    load_warnings: List[str] = field(default_factory=list)
     stats: PipelineStats = field(default_factory=PipelineStats)
 
 
@@ -82,6 +91,68 @@ def _checkpoint_stats_with_reconciled_errors(
     )
 
 
+def _atomic_write_text(path: os.PathLike[str] | str, content: str) -> None:
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if destination.is_file() and destination.read_text(encoding="utf-8") == content:
+            return
+    except (OSError, UnicodeError):
+        pass
+    temp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=destination.parent,
+            prefix=f".{destination.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            temp_path = Path(handle.name)
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, destination)
+        temp_path = None
+    finally:
+        if temp_path is not None:
+            try:
+                temp_path.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def _atomic_write_json(path: os.PathLike[str] | str, payload: Any) -> None:
+    _atomic_write_text(
+        path,
+        json.dumps(payload, indent=4, ensure_ascii=False),
+    )
+
+
+def _load_checkpoint_object(
+    path: os.PathLike[str] | str,
+    state: CheckpointState,
+) -> Optional[Dict[str, Any]]:
+    source = Path(path)
+    if not source.exists():
+        return None
+    try:
+        loaded = json.loads(source.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        state.load_warnings.append(
+            f"{source}: ignored invalid checkpoint JSON: {type(exc).__name__}: {exc}"
+        )
+        return None
+    if not isinstance(loaded, dict):
+        state.load_warnings.append(
+            f"{source}: ignored checkpoint JSON with non-object root "
+            f"({type(loaded).__name__})"
+        )
+        return None
+    return loaded
+
+
 def save_checkpoint(
     results,
     once_retry_count_dict,
@@ -95,6 +166,11 @@ def save_checkpoint(
     source_runtime_status: Optional[Dict[str, Dict[str, Any]]] = None,
     source_runtime_pass_cache: Optional[Dict[str, Any]] = None,
     repair_records: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    module_sources: Optional[Dict[str, str]] = None,
+    module_revision: Optional[Dict[str, Any]] = None,
+    cargo_manifest_sections: Optional[Dict[str, Any]] = None,
+    retired_functions: Optional[Dict[str, Dict[str, Any]]] = None,
+    executable_entrypoint: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Persist pipeline state using the legacy multi-file checkpoint layout."""
     os.makedirs(output_dir, exist_ok=True)
@@ -102,29 +178,75 @@ def save_checkpoint(
     reconcile_error_records_with_results(results, all_error_funcs_content)
     checkpoint_stats = _checkpoint_stats_with_reconciled_errors(stats, all_error_funcs_content)
 
-    with open(os.path.join(output_dir, "results.json"), "w", encoding="utf-8") as f:
-        json.dump(results, f, indent=4, ensure_ascii=False)
-    with open(os.path.join(output_dir, "all_error_funcs_content.json"), "w", encoding="utf-8") as f:
-        json.dump(all_error_funcs_content, f, indent=4, ensure_ascii=False)
+    _atomic_write_json(os.path.join(output_dir, "results.json"), results)
+    _atomic_write_json(
+        os.path.join(output_dir, "all_error_funcs_content.json"),
+        all_error_funcs_content,
+    )
+    _atomic_write_json(
+        os.path.join(output_dir, "checkpoint.json"),
+        checkpoint_stats.to_checkpoint_dict(),
+    )
+    _atomic_write_json(
+        artifact_path(output_dir, "once_retry_count_dict.json"),
+        once_retry_count_dict,
+    )
+    _atomic_write_json(
+        artifact_path(output_dir, "dependency_overrides.json"),
+        dict(dependency_overrides or {}),
+    )
+    _atomic_write_json(
+        artifact_path(output_dir, "pending_accepted.json"),
+        pending_accepted or {},
+    )
+    _atomic_write_json(
+        artifact_path(output_dir, "runtime_status.json"),
+        runtime_status or {},
+    )
+    _atomic_write_json(
+        artifact_path(output_dir, "source_runtime_status.json"),
+        source_runtime_status or {},
+    )
+    _atomic_write_json(
+        artifact_path(output_dir, "source_runtime_pass_cache.json"),
+        source_runtime_pass_cache or {},
+    )
+    _atomic_write_json(
+        artifact_path(output_dir, "repair_records.json"),
+        repair_records or {},
+    )
+    _atomic_write_json(
+        artifact_path(output_dir, "retired_functions.json"),
+        retired_functions or {},
+    )
+    _atomic_write_json(
+        artifact_path(output_dir, "executable_entrypoint.json"),
+        executable_entrypoint or {},
+    )
 
-    with open(os.path.join(output_dir, "checkpoint.json"), "w", encoding="utf-8") as f:
-        json.dump(checkpoint_stats.to_checkpoint_dict(), f, indent=4, ensure_ascii=False)
-
-    with open(artifact_path(output_dir, "once_retry_count_dict.json"), "w", encoding="utf-8") as f:
-        json.dump(once_retry_count_dict, f, indent=4, ensure_ascii=False)
-    with open(artifact_path(output_dir, "dependency_overrides.json"), "w", encoding="utf-8") as f:
-        json.dump(dict(dependency_overrides or {}), f, indent=4, ensure_ascii=False)
-
-    with open(artifact_path(output_dir, "pending_accepted.json"), "w", encoding="utf-8") as f:
-        json.dump(pending_accepted or {}, f, indent=4, ensure_ascii=False)
-    with open(artifact_path(output_dir, "runtime_status.json"), "w", encoding="utf-8") as f:
-        json.dump(runtime_status or {}, f, indent=4, ensure_ascii=False)
-    with open(artifact_path(output_dir, "source_runtime_status.json"), "w", encoding="utf-8") as f:
-        json.dump(source_runtime_status or {}, f, indent=4, ensure_ascii=False)
-    with open(artifact_path(output_dir, "source_runtime_pass_cache.json"), "w", encoding="utf-8") as f:
-        json.dump(source_runtime_pass_cache or {}, f, indent=4, ensure_ascii=False)
-    with open(artifact_path(output_dir, "repair_records.json"), "w", encoding="utf-8") as f:
-        json.dump(repair_records or {}, f, indent=4, ensure_ascii=False)
+    if module_sources is not None:
+        modules_dir = state_dir(output_dir) / "module_sources"
+        modules_dir.mkdir(parents=True, exist_ok=True)
+        source_files: Dict[str, str] = {}
+        for source_name, module_text in sorted(module_sources.items()):
+            digest = hashlib.sha256(source_name.encode("utf-8", errors="ignore")).hexdigest()[:16]
+            filename = f"{digest}.rs"
+            _atomic_write_text(modules_dir / filename, str(module_text or ""))
+            source_files[source_name] = filename
+        manifest = {
+            "schema_version": 1,
+            "sources": source_files,
+            "revision": dict(module_revision or {}),
+        }
+        _atomic_write_json(
+            state_dir(output_dir) / "module_revisions.json",
+            manifest,
+        )
+    if cargo_manifest_sections is not None:
+        _atomic_write_json(
+            state_dir(output_dir) / "cargo_manifest_sections.json",
+            cargo_manifest_sections,
+        )
 
 
 def load_checkpoint(output_dir) -> CheckpointState:
@@ -141,71 +263,97 @@ def load_checkpoint(output_dir) -> CheckpointState:
     source_runtime_status_path = resolve_existing_artifact(output_dir, "source_runtime_status.json")
     source_runtime_pass_cache_path = resolve_existing_artifact(output_dir, "source_runtime_pass_cache.json")
     repair_records_path = resolve_existing_artifact(output_dir, "repair_records.json")
+    retired_functions_path = resolve_existing_artifact(output_dir, "retired_functions.json")
+    executable_entrypoint_path = resolve_existing_artifact(output_dir, "executable_entrypoint.json")
+    module_manifest_path = state_dir(output_dir) / "module_revisions.json"
+    cargo_manifest_sections_path = state_dir(output_dir) / "cargo_manifest_sections.json"
 
-    if os.path.exists(results_path):
-        with open(results_path, "r", encoding="utf-8") as f:
-            loaded = json.load(f)
-            for k, v in loaded.items():
-                state.results[k] = v
+    loaded = _load_checkpoint_object(results_path, state)
+    if loaded is not None:
+        for k, v in loaded.items():
+            state.results[k] = v if isinstance(v, dict) else {}
 
-    if os.path.exists(retry_path):
-        with open(retry_path, "r", encoding="utf-8") as f:
-            loaded = json.load(f)
-            for k, v in loaded.items():
-                state.once_retry_count_dict[k] = v
+    loaded = _load_checkpoint_object(retry_path, state)
+    if loaded is not None:
+        for k, v in loaded.items():
+            state.once_retry_count_dict[k] = v if isinstance(v, dict) else {}
 
-    if os.path.exists(error_path):
-        with open(error_path, "r", encoding="utf-8") as f:
-            loaded = json.load(f)
-            for k, v in loaded.items():
-                state.all_error_funcs_content[k] = v
+    loaded = _load_checkpoint_object(error_path, state)
+    if loaded is not None:
+        for k, v in loaded.items():
+            state.all_error_funcs_content[k] = v if isinstance(v, dict) else {}
 
-    if os.path.exists(checkpoint_path):
-        with open(checkpoint_path, "r", encoding="utf-8") as f:
-            state.stats = PipelineStats.from_checkpoint(json.load(f))
+    loaded = _load_checkpoint_object(checkpoint_path, state)
+    if loaded is not None:
+        state.stats = PipelineStats.from_checkpoint(loaded)
 
-    if os.path.exists(dependency_path):
-        with open(dependency_path, "r", encoding="utf-8") as f:
-            loaded = json.load(f)
-            if isinstance(loaded, dict):
-                state.dependency_overrides = {
-                    str(k): str(v)
-                    for k, v in loaded.items()
-                    if str(k).strip() and str(k).strip() != "libc"
-                }
+    loaded = _load_checkpoint_object(dependency_path, state)
+    if loaded is not None:
+        state.dependency_overrides = {
+            str(k): str(v)
+            for k, v in loaded.items()
+            if str(k).strip() and str(k).strip() != "libc"
+        }
 
-    if os.path.exists(pending_path):
-        with open(pending_path, "r", encoding="utf-8") as f:
-            loaded = json.load(f)
-            if isinstance(loaded, dict):
-                for k, v in loaded.items():
-                    state.pending_accepted[k] = v if isinstance(v, dict) else {}
+    loaded = _load_checkpoint_object(pending_path, state)
+    if loaded is not None:
+        for k, v in loaded.items():
+            state.pending_accepted[k] = v if isinstance(v, dict) else {}
 
-    if os.path.exists(runtime_status_path):
-        with open(runtime_status_path, "r", encoding="utf-8") as f:
-            loaded = json.load(f)
-            if isinstance(loaded, dict):
-                for k, v in loaded.items():
-                    state.runtime_status[k] = v if isinstance(v, dict) else {}
+    loaded = _load_checkpoint_object(runtime_status_path, state)
+    if loaded is not None:
+        for k, v in loaded.items():
+            state.runtime_status[k] = v if isinstance(v, dict) else {}
 
-    if os.path.exists(source_runtime_status_path):
-        with open(source_runtime_status_path, "r", encoding="utf-8") as f:
-            loaded = json.load(f)
-            if isinstance(loaded, dict):
-                for k, v in loaded.items():
-                    state.source_runtime_status[k] = v if isinstance(v, dict) else {}
+    loaded = _load_checkpoint_object(source_runtime_status_path, state)
+    if loaded is not None:
+        for k, v in loaded.items():
+            state.source_runtime_status[k] = v if isinstance(v, dict) else {}
 
-    if os.path.exists(source_runtime_pass_cache_path):
-        with open(source_runtime_pass_cache_path, "r", encoding="utf-8") as f:
-            loaded = json.load(f)
-            if isinstance(loaded, dict):
-                state.source_runtime_pass_cache = loaded
+    loaded = _load_checkpoint_object(source_runtime_pass_cache_path, state)
+    if loaded is not None:
+        state.source_runtime_pass_cache = loaded
 
-    if os.path.exists(repair_records_path):
-        with open(repair_records_path, "r", encoding="utf-8") as f:
-            loaded = json.load(f)
-            if isinstance(loaded, dict):
-                for k, v in loaded.items():
-                    state.repair_records[k] = v if isinstance(v, list) else []
+    loaded = _load_checkpoint_object(repair_records_path, state)
+    if loaded is not None:
+        for k, v in loaded.items():
+            state.repair_records[k] = v if isinstance(v, list) else []
+
+    loaded = _load_checkpoint_object(retired_functions_path, state)
+    if loaded is not None:
+        state.retired_functions = {
+            str(k): v
+            for k, v in loaded.items()
+            if isinstance(v, dict)
+        }
+
+    loaded = _load_checkpoint_object(executable_entrypoint_path, state)
+    if loaded is not None:
+        state.executable_entrypoint = loaded
+
+    manifest = _load_checkpoint_object(module_manifest_path, state)
+    if manifest is not None:
+        source_files = manifest.get("sources", {})
+        modules_dir = state_dir(output_dir) / "module_sources"
+        if isinstance(source_files, dict):
+            for source_name, filename in source_files.items():
+                module_path = modules_dir / str(filename)
+                if module_path.parent != modules_dir or not module_path.is_file():
+                    continue
+                try:
+                    state.module_sources[str(source_name)] = module_path.read_text(
+                        encoding="utf-8"
+                    )
+                except (OSError, UnicodeError) as exc:
+                    state.load_warnings.append(
+                        f"{module_path}: ignored unreadable module checkpoint: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
+        revision = manifest.get("revision", {})
+        state.module_revision = revision if isinstance(revision, dict) else {}
+
+    loaded_sections = _load_checkpoint_object(cargo_manifest_sections_path, state)
+    if loaded_sections is not None:
+        state.cargo_manifest_sections = loaded_sections
 
     return state

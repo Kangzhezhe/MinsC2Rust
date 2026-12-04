@@ -140,18 +140,9 @@ def extract_rust_code(text):
 
 def normalize_rust_module_name(source_name):
     """Convert arbitrary source names to valid Rust module names."""
-    normalized_chars = []
-    for ch in source_name:
-        if ch.isalnum() or ch == "_":
-            normalized_chars.append(ch)
-        else:
-            normalized_chars.append("_")
-    normalized = "".join(normalized_chars)
-    if not normalized:
-        normalized = "module"
-    if normalized[0].isdigit():
-        normalized = f"m_{normalized}"
-    return normalized
+    from pipeline.rust_module_names import normalize_rust_module_name as normalize
+
+    return normalize(source_name)
 
 
 @dataclass
@@ -172,7 +163,37 @@ class RustSplitResult:
     diagnostic: str = ""
 
 
+@dataclass(frozen=True)
+class RustTopLevelItem:
+    item_type: str
+    name: str
+    start_line: int
+    end_line: int
+    code: str
+    canonical: str = ""
+    cfg_key: str = ""
+
+
+@dataclass(frozen=True)
+class RustAstInventoryItem:
+    item_type: str
+    name: str
+    scope: str
+    canonical: str
+
+
+@dataclass(frozen=True)
+class RustSafetyItem:
+    kind: str
+    start_line: int
+    end_line: int
+    detail: str
+
+
 _AST_SPLIT_CACHE = {}
+_AST_ITEM_CACHE = {}
+_AST_INVENTORY_CACHE = {}
+_AST_SAFETY_CACHE = {}
 _AST_SPLIT_CACHE_LOCK = threading.Lock()
 _RUST_AST_BIN = None
 _RUST_AST_BIN_LOCK = threading.Lock()
@@ -227,8 +248,20 @@ def _resolve_rust_ast_binary():
         os.path.join(root, "target", "release", "test_project"),
         os.path.join(root, "target", "debug", "test_project"),
     ]
+    source_paths = [os.path.join(root, "Cargo.toml")]
+    source_root = os.path.join(root, "src")
+    for dirpath, _, filenames in os.walk(source_root):
+        source_paths.extend(
+            os.path.join(dirpath, filename)
+            for filename in filenames
+            if filename.endswith(".rs")
+        )
+    newest_source_mtime = max(
+        (os.path.getmtime(path) for path in source_paths if os.path.exists(path)),
+        default=0,
+    )
     for candidate in candidates:
-        if os.path.exists(candidate):
+        if os.path.exists(candidate) and os.path.getmtime(candidate) >= newest_source_mtime:
             return candidate
 
     try:
@@ -259,6 +292,251 @@ def _get_rust_ast_binary():
             return _RUST_AST_BIN
         _RUST_AST_BIN = _resolve_rust_ast_binary()
         return _RUST_AST_BIN
+
+
+def split_rust_top_level_items_structural(code, tmp_dir=None):
+    """Return text-preserving top-level Rust items from the syn parser.
+
+    Each item carries its original source slice. The AST supplies item kind,
+    identity, and span; callers should still render `item.code` rather than
+    pretty-printing the AST if they need stable comments/formatting/macros.
+    """
+    parser_bin = _get_rust_ast_binary()
+    if not parser_bin:
+        return None
+
+    cleaned = remove_markdown_code_block(code)
+    digest = hashlib.sha256(cleaned.encode("utf-8", errors="ignore")).hexdigest()
+
+    with _AST_SPLIT_CACHE_LOCK:
+        cached = _AST_ITEM_CACHE.get(digest)
+        if cached is not None:
+            return cached
+
+    work_dir = None
+    created_tmp = False
+    try:
+        if tmp_dir:
+            work_dir = os.path.abspath(tmp_dir)
+            os.makedirs(work_dir, exist_ok=True)
+        else:
+            work_dir = tempfile.mkdtemp(prefix="rust_ast_items_")
+            created_tmp = True
+
+        src_path = os.path.join(work_dir, f"ast_input_{digest[:12]}.rs")
+        out_path = os.path.join(work_dir, f"ast_defs_{digest[:12]}.json")
+
+        with open(src_path, "w", encoding="utf-8") as f:
+            f.write(cleaned)
+
+        proc = subprocess.run(
+            [parser_bin, src_path, out_path],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+        )
+        if proc.returncode != 0 or not os.path.exists(out_path):
+            return None
+
+        with open(out_path, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+        defs = payload.get("items", []) if isinstance(payload, dict) else payload
+
+        lines = cleaned.splitlines(keepends=True)
+        total_lines = len(lines)
+        items = []
+        for item in defs:
+            try:
+                start_line = int(item.get("start_line", 0))
+                end_line = int(item.get("end_line", 0))
+            except Exception:
+                continue
+            if start_line <= 0 or end_line <= 0:
+                continue
+            start_line = max(1, min(start_line, total_lines))
+            end_line = max(start_line, min(end_line, total_lines))
+            code_block = "".join(lines[start_line - 1:end_line]).strip()
+            if not code_block:
+                continue
+            items.append(
+                RustTopLevelItem(
+                    item_type=str(item.get("type", "") or ""),
+                    name=str(item.get("name", "") or ""),
+                    start_line=start_line,
+                    end_line=end_line,
+                    code=code_block,
+                    canonical=str(item.get("canonical", "") or ""),
+                    cfg_key=str(item.get("cfg_key", "") or ""),
+                )
+            )
+
+        items = sorted(items, key=lambda item: (item.start_line, item.end_line))
+        with _AST_SPLIT_CACHE_LOCK:
+            if len(_AST_ITEM_CACHE) > 2048:
+                _AST_ITEM_CACHE.clear()
+            _AST_ITEM_CACHE[digest] = items
+        return items
+    except Exception:
+        return None
+    finally:
+        if created_tmp and work_dir and os.path.exists(work_dir):
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def build_rust_ast_inventory(code, tmp_dir=None):
+    """Build a recursive, comment-insensitive inventory of Rust AST items."""
+    parser_bin = _get_rust_ast_binary()
+    if not parser_bin:
+        return None
+
+    cleaned = remove_markdown_code_block(code)
+    digest = hashlib.sha256(cleaned.encode("utf-8", errors="ignore")).hexdigest()
+    with _AST_SPLIT_CACHE_LOCK:
+        if digest in _AST_INVENTORY_CACHE:
+            return _AST_INVENTORY_CACHE[digest]
+
+    work_dir = None
+    created_tmp = False
+    try:
+        if tmp_dir:
+            work_dir = os.path.abspath(tmp_dir)
+            os.makedirs(work_dir, exist_ok=True)
+        else:
+            work_dir = tempfile.mkdtemp(prefix="rust_ast_inventory_")
+            created_tmp = True
+
+        src_path = os.path.join(work_dir, f"inventory_input_{digest[:12]}.rs")
+        out_path = os.path.join(work_dir, f"inventory_{digest[:12]}.json")
+        with open(src_path, "w", encoding="utf-8") as f:
+            f.write(cleaned)
+
+        proc = subprocess.run(
+            [parser_bin, src_path, out_path],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+        )
+        if proc.returncode != 0 or not os.path.exists(out_path):
+            return None
+
+        with open(out_path, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+        if not isinstance(payload, dict) or not isinstance(payload.get("inventory"), list):
+            return None
+
+        inventory = [
+            RustAstInventoryItem(
+                item_type=str(item.get("type", "") or ""),
+                name=str(item.get("name", "") or ""),
+                scope=str(item.get("scope", "") or ""),
+                canonical=str(item.get("canonical", "") or ""),
+            )
+            for item in payload["inventory"]
+            if isinstance(item, dict) and str(item.get("type", "") or "")
+        ]
+        with _AST_SPLIT_CACHE_LOCK:
+            if len(_AST_INVENTORY_CACHE) > 2048:
+                _AST_INVENTORY_CACHE.clear()
+            _AST_INVENTORY_CACHE[digest] = inventory
+        return inventory
+    except Exception:
+        return None
+    finally:
+        if created_tmp and work_dir and os.path.exists(work_dir):
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def build_rust_safety_inventory(code, tmp_dir=None):
+    """Return unsafe, FFI, raw-pointer, and placeholder nodes from syn AST."""
+    parser_bin = _get_rust_ast_binary()
+    if not parser_bin:
+        return None
+
+    cleaned = remove_markdown_code_block(code)
+    digest = hashlib.sha256(cleaned.encode("utf-8", errors="ignore")).hexdigest()
+    with _AST_SPLIT_CACHE_LOCK:
+        if digest in _AST_SAFETY_CACHE:
+            return _AST_SAFETY_CACHE[digest]
+
+    work_dir = None
+    created_tmp = False
+    try:
+        if tmp_dir:
+            work_dir = os.path.abspath(tmp_dir)
+            os.makedirs(work_dir, exist_ok=True)
+        else:
+            work_dir = tempfile.mkdtemp(prefix="rust_ast_safety_")
+            created_tmp = True
+
+        src_path = os.path.join(work_dir, f"safety_input_{digest[:12]}.rs")
+        out_path = os.path.join(work_dir, f"safety_{digest[:12]}.json")
+        with open(src_path, "w", encoding="utf-8") as f:
+            f.write(cleaned)
+
+        proc = subprocess.run(
+            [parser_bin, src_path, out_path],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+        )
+        if proc.returncode != 0 or not os.path.exists(out_path):
+            return None
+
+        with open(out_path, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+        if not isinstance(payload, dict) or not isinstance(payload.get("safety"), list):
+            return None
+        safety = [
+            RustSafetyItem(
+                kind=str(item.get("kind", "") or ""),
+                start_line=int(item.get("start_line", 0) or 0),
+                end_line=int(item.get("end_line", 0) or 0),
+                detail=str(item.get("detail", "") or ""),
+            )
+            for item in payload["safety"]
+            if isinstance(item, dict) and str(item.get("kind", "") or "")
+        ]
+        with _AST_SPLIT_CACHE_LOCK:
+            if len(_AST_SAFETY_CACHE) > 2048:
+                _AST_SAFETY_CACHE.clear()
+            _AST_SAFETY_CACHE[digest] = safety
+        return safety
+    except Exception:
+        return None
+    finally:
+        if created_tmp and work_dir and os.path.exists(work_dir):
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def rust_ast_inventories_equivalent(left, right):
+    """Compare complete Rust modules by recursive canonical AST inventory."""
+    left_inventory = build_rust_ast_inventory(left)
+    right_inventory = build_rust_ast_inventory(right)
+    if left_inventory is None or right_inventory is None:
+        return False
+
+    def identities(inventory):
+        regular_items = sorted(
+            (item.item_type, item.scope, item.name, item.canonical)
+            for item in inventory
+            if item.item_type not in {"Use", "UseBinding"}
+        )
+        use_bindings = sorted(
+            {
+                (item.item_type, item.scope, item.name, item.canonical)
+                for item in inventory
+                if item.item_type == "UseBinding"
+            }
+        )
+        return regular_items, use_bindings
+
+    return identities(left_inventory) == identities(right_inventory)
 
 
 def _split_rust_code_with_syn_ast(code, tmp_dir=None):
@@ -303,7 +581,8 @@ def _split_rust_code_with_syn_ast(code, tmp_dir=None):
             return None
 
         with open(out_path, "r", encoding="utf-8") as f:
-            defs = json.load(f)
+            payload = json.load(f)
+        defs = payload.get("items", []) if isinstance(payload, dict) else payload
 
         lines = cleaned.splitlines(keepends=True)
         total_lines = len(lines)
@@ -557,6 +836,50 @@ def is_rust_snippet_brace_balanced(code):
     return depth == 0
 
 
+def _expand_rust_item_start_over_metadata(cleaned, line_start):
+    """Include contiguous outer attributes/doc comments in a lexical item span."""
+    prefix_lines = cleaned[:line_start].splitlines(keepends=True)
+    if not prefix_lines:
+        return line_start
+
+    index = len(prefix_lines) - 1
+    while index >= 0:
+        stripped = prefix_lines[index].strip()
+        if not stripped:
+            break
+        if stripped.startswith("///"):
+            index -= 1
+            continue
+        if stripped.startswith("/**"):
+            index -= 1
+            continue
+        if stripped.endswith("*/"):
+            block_start = index
+            while block_start >= 0 and "/**" not in prefix_lines[block_start]:
+                block_start -= 1
+            if block_start < 0:
+                break
+            index = block_start - 1
+            continue
+        if stripped.startswith("#["):
+            index -= 1
+            continue
+        if stripped.endswith("]"):
+            attribute_start = index
+            while attribute_start >= 0 and not prefix_lines[attribute_start].lstrip().startswith("#["):
+                if not prefix_lines[attribute_start].strip():
+                    attribute_start = -1
+                    break
+                attribute_start -= 1
+            if attribute_start < 0:
+                break
+            index = attribute_start - 1
+            continue
+        break
+
+    return sum(len(line) for line in prefix_lines[: index + 1])
+
+
 def extract_rust_functions(code):
     """
     Extract Rust function definitions from source text using brace matching.
@@ -607,7 +930,8 @@ def extract_rust_functions(code):
             continue
 
         prior_newline = cleaned.rfind("\n", 0, line_start)
-        start_idx = 0 if prior_newline == -1 else prior_newline + 1
+        signature_start = 0 if prior_newline == -1 else prior_newline + 1
+        start_idx = _expand_rust_item_start_over_metadata(cleaned, signature_start)
         end_idx = close_brace + 1
         fn_code = cleaned[start_idx:end_idx].strip()
         spans.append(RustFunctionSpan(name=name, start=start_idx, end=end_idx, code=fn_code))

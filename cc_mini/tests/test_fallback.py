@@ -509,6 +509,47 @@ class _NoToolThenFallbackClient:
         return False
 
 
+class _NoToolThenFinishClient:
+    has_fallback = False
+
+    def __init__(self, no_tool_responses):
+        self.no_tool_responses = no_tool_responses
+        self.calls = 0
+
+    def create_message(self, **kwargs):
+        self.calls += 1
+        if self.calls <= self.no_tool_responses:
+            return LLMMessage(content=[{"type": "text", "text": "plain text"}])
+        return LLMMessage(
+            content=[
+                {
+                    "type": "tool_use",
+                    "id": "finish-1",
+                    "name": "finish",
+                    "input": {"final_answer": "done"},
+                }
+            ]
+        )
+
+    def stream_messages(self, **kwargs):
+        raise AssertionError("stream should not be used")
+
+    def consume_status_events(self):
+        return []
+
+    def error_message(self, exc):
+        return str(exc)
+
+    def is_authentication_error(self, exc):
+        return False
+
+    def is_retryable_error(self, exc):
+        return False
+
+    def is_api_error(self, exc):
+        return False
+
+
 class EngineFallbackTest(unittest.TestCase):
     def test_no_tool_retries_exhausted_uses_fallback_once(self):
         original_max_retries = engine_mod._MAX_RETRIES
@@ -520,6 +561,7 @@ class EngineFallbackTest(unittest.TestCase):
                 tools=[_NoopTool(), FinishTool()],
                 system_prompt="system",
                 permission_checker=PermissionChecker(auto_approve=True),
+                no_tool_max_retries=2,
             )
             client = _NoToolThenFallbackClient()
             engine._client = client
@@ -530,6 +572,30 @@ class EngineFallbackTest(unittest.TestCase):
             self.assertEqual(client.fallback_calls, 1)
             self.assertIn(("text", "done\n"), events)
             self.assertTrue(any(e[0] == "error" and "no tools called retries exhausted" in e[1] for e in events))
+        finally:
+            engine_mod._MAX_RETRIES = original_max_retries
+            engine_mod._RETRY_BACKOFF = original_backoff
+
+    def test_no_tool_retry_budget_is_independent_and_supports_longer_runs(self):
+        original_max_retries = engine_mod._MAX_RETRIES
+        original_backoff = engine_mod._RETRY_BACKOFF
+        engine_mod._MAX_RETRIES = 1
+        engine_mod._RETRY_BACKOFF = (0,)
+        try:
+            engine = Engine(
+                tools=[_NoopTool(), FinishTool()],
+                system_prompt="system",
+                permission_checker=PermissionChecker(auto_approve=True),
+                no_tool_max_retries=6,
+            )
+            client = _NoToolThenFinishClient(no_tool_responses=6)
+            engine._client = client
+
+            events = list(engine.submit("hello"))
+
+            self.assertEqual(client.calls, 7)
+            self.assertIn(("text", "done\n"), events)
+            self.assertFalse(any(e[0] == "error" and "exhausted" in e[1] for e in events))
         finally:
             engine_mod._MAX_RETRIES = original_max_retries
             engine_mod._RETRY_BACKOFF = original_backoff

@@ -9,9 +9,10 @@ import sys
 from tqdm import tqdm
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), 'src')))
 from parse_config import read_config, setup_project_directories
-from models.llm_model import generate_response
+from models.llm_model import DEFAULT_MAX_PROMPT_LENGTH, generate_response
 from metrics import calculate_compile_pass_rates, calculate_retry_pass_rates, calculate_tests_pass_rates,calculate_asserts_count,calculate_loc_statistics, merge_results
-from merge_c_h import process_compile_commands, process_files
+from merge_c_h import get_last_source_id_map, process_files
+from src.pipeline.compile_targets import prepare_compile_target
 from utils import deduplicate_code, run_command, update_test_timeout,parse_and_deduplicate_errors,Memory
 from prompts import generate_extra_prompt,fix_extra_prompt, generate_extra_prompt_fix, get_json_parsing_fix_prompt
 from logger import logger_init
@@ -20,13 +21,12 @@ from src.data_manager import DataManager
 from test_unsafe import calculate_safety_metrics
 
 
-def _write_normalized_compile_commands(compile_commands_path, tmp_dir):
-    os.makedirs(tmp_dir, exist_ok=True)
-    normalized_path = os.path.join(tmp_dir, 'compile_commands.normalized.json')
-    compile_commands = process_compile_commands(compile_commands_path, write_back=False)
-    with open(normalized_path, 'w') as f:
-        json.dump(compile_commands, f, indent=4)
-    return normalized_path
+def _write_normalized_compile_commands(cfg):
+    resolution = prepare_compile_target(cfg)
+    return (
+        os.path.join(cfg["Paths"]["tmp_dir"], "compile_commands.normalized.json"),
+        resolution.source_root,
+    )
 
 def get_source_path(source, src_names,output_project_path):
     if source in src_names:
@@ -34,13 +34,13 @@ def get_source_path(source, src_names,output_project_path):
     else:
         return f"{output_project_path}/tests/{source.replace('-','_')}.rs"
 
-def process_files_refactoring(data_manager, source, all_include_files, include_dict, results, src_names, test_names, funcs_child, output_project_path, llm_model,check=True):
+def process_files_refactoring(data_manager, source, all_include_files, include_dict, results, src_names, test_names, funcs_child, output_project_path, llm_model,check=True, max_prompt_chars=DEFAULT_MAX_PROMPT_LENGTH):
     for include_file in all_include_files:
         if include_file in src_names and include_file in results:
             child_source = include_dict.get(include_file, [])
-            post_process_source(data_manager, include_file, child_source, results, src_names, test_names, funcs_child, output_project_path, llm_model,check=check)
+            post_process_source(data_manager, include_file, child_source, results, src_names, test_names, funcs_child, output_project_path, llm_model,check=check, max_prompt_chars=max_prompt_chars)
     child_source = include_dict.get(source, [])
-    test_error = post_process_source(data_manager, source, child_source, results, src_names, test_names, funcs_child, output_project_path, llm_model,check=check)
+    test_error = post_process_source(data_manager, source, child_source, results, src_names, test_names, funcs_child, output_project_path, llm_model,check=check, max_prompt_chars=max_prompt_chars)
     return test_error
 
 def run_tests_and_get_failed_cases(output_project_path, source,funcs_child):
@@ -134,7 +134,7 @@ def record_trajectory(input_dict, response, error_msg, llm_model, trajectory_mem
     trajectory_memory.add(trajectory_response)
     print(trajectory_memory.get_context())
 
-def post_process(data_manager, output_dir, output_project_path, src_names, test_names, funcs_childs, include_dict, sorted_funcs_depth, llm_model="qwen",eval_only=False,test_timeout=60000):
+def post_process(data_manager, output_dir, output_project_path, src_names, test_names, funcs_childs, include_dict, sorted_funcs_depth, llm_model="qwen",eval_only=False,test_timeout=60000,max_prompt_chars=DEFAULT_MAX_PROMPT_LENGTH):
     all_error_funcs_content = defaultdict(dict) 
     once_retry_count_dict = defaultdict(dict)
     results = defaultdict(dict)
@@ -173,12 +173,12 @@ def post_process(data_manager, output_dir, output_project_path, src_names, test_
                     if include_file in src_names and include_file in results:
                         all_source_names.add(f"pub mod {include_file.replace('-', '_')};")
                         child_source = include_dict.get(include_file, [])
-                        post_process_source(data_manager, include_file, child_source, results, src_names, test_names, funcs_child, output_project_path, llm_model)
+                        post_process_source(data_manager, include_file, child_source, results, src_names, test_names, funcs_child, output_project_path, llm_model, max_prompt_chars=max_prompt_chars)
                 with open(lib_rs_path, 'w') as f:
                     f.write('\n'.join(all_source_names))
                     f.write('\n')
                 child_source = include_dict.get(source, [])
-                post_process_source(data_manager, source, child_source, results, src_names, test_names, funcs_child, output_project_path, llm_model)
+                post_process_source(data_manager, source, child_source, results, src_names, test_names, funcs_child, output_project_path, llm_model, max_prompt_chars=max_prompt_chars)
 
 
     # with open(os.path.join(output_dir, 'results.json'), 'w') as f:
@@ -359,7 +359,7 @@ def remove_function_definitions(extra):
     return pattern.sub('', extra)
 
 
-def post_process_source(data_manager, source, child_source, results, src_names, test_names, funcs_child, output_project_path, llm_model="qwen",check=True):
+def post_process_source(data_manager, source, child_source, results, src_names, test_names, funcs_child, output_project_path, llm_model="qwen",check=True,max_prompt_chars=DEFAULT_MAX_PROMPT_LENGTH):
     if source not in results:
         return "source not in results"
     print(f"Processing {source}...")
@@ -433,7 +433,7 @@ def post_process_source(data_manager, source, child_source, results, src_names, 
 
         prompt = generate_extra_prompt(first_lines, source, child_source, all_child_func_list)
 
-        response = generate_response(prompt, llm_model, temperature=0,max_prompt_length=35000)
+        response = generate_response(prompt, llm_model, temperature=0,max_prompt_length=max_prompt_chars)
         template = response.replace("```rust", "").replace("```", "")
 
         with open(src_output_path, 'w') as file:
@@ -449,7 +449,7 @@ def post_process_source(data_manager, source, child_source, results, src_names, 
             prompt_fix = fix_extra_prompt(prompt1, response, source, child_source, parse_and_deduplicate_errors(test_error))
             print(f"##################################################################################################")
             print(f"Prompt length: {len(prompt_fix)}")
-            response = generate_response(prompt_fix, llm_model, temperature=0,max_prompt_length=35000)
+            response = generate_response(prompt_fix, llm_model, temperature=0,max_prompt_length=max_prompt_chars)
             response = response.replace("```json\n", "").replace("\n```", "").replace("```json", "").replace("```", "")
             
             print(response)
@@ -490,7 +490,7 @@ def post_process_source(data_manager, source, child_source, results, src_names, 
                     except subprocess.CalledProcessError:
                         raise Exception(f"达到最大重试次数且SWEAgent无法修复，请手动修改{source}文件的编译错误然后重新运行")
                 print("Reached maximum attempts, regenerating template.")
-                response = generate_response(prompt, llm_model, temperature=0,max_prompt_length=35000)
+                response = generate_response(prompt, llm_model, temperature=0,max_prompt_length=max_prompt_chars)
                 template = response.replace("```rust", "").replace("```", "")
                 with open(src_output_path, 'w') as file:
                     file.write(template + content)
@@ -511,9 +511,13 @@ if __name__ == "__main__":
 
     llm_model = params.get('model', 'qwen')
 
-    normalized_compile_commands_path = _write_normalized_compile_commands(compile_commands_path, tmp_dir)
+    normalized_compile_commands_path, source_root = _write_normalized_compile_commands(cfg)
 
-    include_dict,all_file_paths = process_files(normalized_compile_commands_path, tmp_dir)
+    include_dict,all_file_paths = process_files(
+        normalized_compile_commands_path,
+        tmp_dir,
+        source_root=source_root,
+    )
     test_path = os.listdir(os.path.join(tmp_dir, 'test_json'))
     test_path = [os.path.join(tmp_dir, 'test_json', f) for f in test_path]
     test_names = [os.path.splitext(os.path.basename(f))[0] for f in test_path]
@@ -528,7 +532,14 @@ if __name__ == "__main__":
         for test_name in test_names:
             include_dict[test_name]=src_names
 
-    sorted_funcs_depth,funcs_childs,include_dict,include_dict_without_fn_pointer,all_pointer_funcs = clang_callgraph(normalized_compile_commands_path,include_dict,all_file_paths,has_test=has_test)
+    sorted_funcs_depth,funcs_childs,include_dict,include_dict_without_fn_pointer,all_pointer_funcs = clang_callgraph(
+        normalized_compile_commands_path,
+        include_dict,
+        all_file_paths,
+        has_test=has_test,
+        func_result_dir=cfg['Paths']['func_result_dir'],
+        source_id_map=get_last_source_id_map(),
+    )
     logger = logger_init(os.path.join(output_dir,'app.log'))
     # 添加 uncovered 测试处理逻辑
     uncovered_test_names = []
@@ -584,4 +595,17 @@ if __name__ == "__main__":
  
     data_manager = DataManager(source_path,include_dict=include_dict,all_pointer_funcs=all_pointer_funcs,include_dict_without_fn_pointer=include_dict_without_fn_pointer,has_test=has_test) 
 
-    post_process(data_manager, output_dir, output_project_path, src_names, test_names, funcs_childs, include_dict, sorted_funcs_depth, llm_model,eval_only=eval_only,test_timeout=params.get('test_timeout',60000))
+    post_process(
+        data_manager,
+        output_dir,
+        output_project_path,
+        src_names,
+        test_names,
+        funcs_childs,
+        include_dict,
+        sorted_funcs_depth,
+        llm_model,
+        eval_only=eval_only,
+        test_timeout=params.get('test_timeout',60000),
+        max_prompt_chars=int(params.get("max_prompt_chars", DEFAULT_MAX_PROMPT_LENGTH)),
+    )

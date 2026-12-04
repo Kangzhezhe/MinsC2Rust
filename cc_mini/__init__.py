@@ -39,6 +39,7 @@ class CCMiniOptions:
     auto_approve: bool = True
     compact_check_each_tool_result: bool = True
     compact_log_path: str | None = None
+    no_tool_max_retries: int | None = None
 
 
 class CCMini:
@@ -104,6 +105,7 @@ class CCMini:
             stream=self.app_config.stream,
             fallback=self.app_config.fallback,
             cost_tracker=self.cost_tracker,
+            no_tool_max_retries=self.options.no_tool_max_retries,
         )
         self.compact_service = CompactService(
             client=self.engine._client,
@@ -141,6 +143,7 @@ class CCMini:
                 _, tool_name, tool_input, result = event
                 if self.on_tool_result is not None:
                     self.on_tool_result(tool_name, tool_input, result)
+            elif event_type == "tool_results_committed":
                 if self.options.compact_check_each_tool_result:
                     self._maybe_auto_compact()
             elif event_type == "error":
@@ -165,6 +168,7 @@ class CCMini:
                 _, tool_name, tool_input, result = event
                 if self.on_tool_result is not None:
                     self.on_tool_result(tool_name, tool_input, result)
+            elif event_type == "tool_results_committed":
                 if self.options.compact_check_each_tool_result:
                     self._maybe_auto_compact()
             elif event_type == "error":

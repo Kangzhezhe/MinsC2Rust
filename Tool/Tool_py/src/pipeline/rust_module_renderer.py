@@ -2,7 +2,7 @@
 
 from typing import Any, Dict, List, Tuple
 
-from utils import normalize_rust_module_name
+from pipeline.rust_module_names import RustModuleNameRegistry
 
 
 class RustModuleSourceRenderer:
@@ -34,15 +34,28 @@ class RustModuleSourceRenderer:
     ) -> Tuple[Dict[str, str], Dict[str, str]]:
         """Render selected archive buckets into Rust module source strings."""
         tools = self.archive_tools
+        module_names = RustModuleNameRegistry(list(archive.keys()) + list(include_files))
         module_sources: Dict[str, str] = {}
         module_to_source: Dict[str, str] = {}
         include_file_set = set(include_files)
 
         for source_name in include_files:
-            module_name = normalize_rust_module_name(source_name)
+            module_name = module_names.module_for_source(source_name)
             module_to_source[module_name] = source_name
             is_test_source = tools._is_test_source(source_name)
             per_source = archive.get(source_name, {})
+            staged_resolver = getattr(tools, "_candidate_module_sources", None)
+            staged_sources = staged_resolver(archive) if callable(staged_resolver) else None
+            exact_source = (
+                (staged_sources or {}).get(source_name)
+                if isinstance(staged_sources, dict)
+                else None
+            )
+            if exact_source is None:
+                exact_source = tools.authoritative_module_source(source_name, per_source)
+            if exact_source is not None:
+                module_sources[module_name] = exact_source
+                continue
             extra_content = per_source.get("extra", "").strip()
             if is_test_source:
                 extra_content = tools._sanitize_non_function_content(extra_content)
@@ -69,11 +82,17 @@ class RustModuleSourceRenderer:
             current_body = "\n\n".join(body_chunks)
             dep_sources = tools._collect_source_dependency_sources(source_name, include_file_set)
             dep_exports_by_module = {
-                normalize_rust_module_name(dep): tools._extract_export_names(dep, archive.get(dep, {}))
+                module_names.module_for_source(dep): tools._extract_export_names(dep, archive.get(dep, {}))
+                for dep in dep_sources
+            }
+            dep_declarations_by_module = {
+                module_names.module_for_source(dep): tools._extract_type_declaration_fingerprints(
+                    (archive.get(dep, {}) or {}).get("extra", "")
+                )
                 for dep in dep_sources
             }
             hinted_dep_modules = (
-                {normalize_rust_module_name(dep) for dep in dep_sources}
+                {module_names.module_for_source(dep) for dep in dep_sources}
                 if tools.enable_dependency_import_guessing
                 else None
             )
@@ -81,6 +100,7 @@ class RustModuleSourceRenderer:
                 extra_content,
                 dep_exports_by_module,
                 hinted_dep_modules=hinted_dep_modules,
+                dep_declarations_by_module=dep_declarations_by_module,
             )
             if cleaned_extra != extra_content:
                 extra_content = cleaned_extra
@@ -99,7 +119,12 @@ class RustModuleSourceRenderer:
                 chunks.append("\n".join(std_imports))
 
             if dep_sources and tools.enable_dependency_import_guessing:
-                dep_imports = tools._build_dependency_imports(current_body, archive, dep_sources)
+                dep_imports = tools._build_dependency_imports(
+                    current_body,
+                    archive,
+                    dep_sources,
+                    module_name_resolver=module_names.module_for_source,
+                )
                 if dep_imports:
                     chunks.append("\n".join(dep_imports))
 

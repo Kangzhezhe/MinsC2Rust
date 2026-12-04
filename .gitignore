@@ -19,17 +19,16 @@ Output/
 benchmarks/*
 !benchmarks/arraylist/
 !benchmarks/arraylist/**
+benchmarks/arraylist/build/
 !benchmarks/c-algorithm/
 !benchmarks/c-algorithm/**
-benchmarks/c-algorithm/build/*
-!benchmarks/c-algorithm/build/compile_commands.json
+benchmarks/c-algorithm/build/
 benchmarks/c-algorithm/src/libcalgo.so
 !benchmarks/crown/
 benchmarks/crown/*
 !benchmarks/crown/Input/
 !benchmarks/crown/Input/**
-benchmarks/crown/Input/build/*
-!benchmarks/crown/Input/build/compile_commands.json
+benchmarks/crown/Input/build/
 benchmarks/crown/Input/output/
 
 .cc-mini.toml
@@ -65,3 +64,10 @@ skills/
 
 __pycache__/
 *.pyc
+
+.venv/
+.pytest_cache/
+target/
+
+# Generated C preprocessing indexes
+/Tool/func_result/new_*.json

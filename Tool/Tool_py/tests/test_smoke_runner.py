@@ -272,6 +272,36 @@ src_dir = child-src
                 ],
             )
 
+    def test_smoke_run_without_reference_validates_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tool_py_root = root / "Tool_py"
+            tool_py_root.mkdir()
+            base_config_path = root / "base.ini"
+            output_root = root / "run"
+            self._write_base_config(base_config_path)
+
+            def fake_runner(command, *, cwd, text, capture_output, check):
+                if Path(command[1]).name == "main.py":
+                    (output_root / "Output" / "verify_project").mkdir(parents=True)
+                return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+            result = run_reference_aligned_arraylist_smoke(
+                tool_py_root=tool_py_root,
+                base_config_path=base_config_path,
+                derived_config_path=output_root / "smoke.ini",
+                output_root=output_root,
+                reference_output_dir=None,
+                runner=fake_runner,
+                clean_output=True,
+            )
+            self.assertTrue(result.ok, result.issues)
+            self.assertIsNone(result.comparison)
+            self.assertEqual(
+                [item.command for item in result.cargo_results],
+                list(CARGO_EXPORT_VALIDATION_COMMANDS),
+            )
+
     def test_reference_aligned_smoke_run_resolves_relative_tool_py_root_commands(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

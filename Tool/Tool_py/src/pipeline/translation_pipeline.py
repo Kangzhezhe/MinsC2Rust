@@ -10,10 +10,13 @@ modules with clearer names:
 * `cc_mini_fallback.py`: CC-MINI assisted fallback and runtime repair.
 """
 
+import copy
 import csv
 import hashlib
 import json
 import os
+import math
+import random
 import re
 import sys
 import time
@@ -25,7 +28,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardi
 
 from cargo_verifier import CargoVerifier
 from data_manager import DataManager
-from models.llm_model import generate_response
+from models.llm_model import CONTEXT_LENGTH_EXCEEDED, DEFAULT_MAX_PROMPT_LENGTH, generate_response
 from pipeline.prompt_builder import PromptBuilder
 from pipeline.auto_repair import AutoRepairActions
 from pipeline.cc_mini_runtime import CcMiniRuntimeAgentAdapter
@@ -37,7 +40,17 @@ from pipeline.rust_archive import RustArchiveBuilder
 from pipeline.rust_project_export import RustProjectExporter
 from pipeline.cc_mini_fallback import CcMiniFallbackCoordinator
 from pipeline.output_layout import artifact_path, logs_dir
+from pipeline.module_revision import ModuleSourceRepository
+from pipeline.function_identity import make_function_ref, function_ref_name, function_ref_owner
+from pipeline.function_retirement import (
+    RETIREMENT_FINAL,
+    RETIREMENT_PENDING,
+    code_references_identifier,
+    retirement_fingerprint_payload,
+    sync_retirement_registry_from_archive,
+)
 from pipeline.stats import PipelineStats, apply_pipeline_stats, current_pipeline_stats
+from pipeline.translation_context import TranslationContextView
 
 
 def _current_pipeline_stats() -> PipelineStats:
@@ -83,6 +96,11 @@ class TranslationPipeline:
         source_runtime_status: Optional[Dict[str, Dict[str, Any]]] = None,
         source_runtime_pass_cache: Optional[Dict[str, Any]] = None,
         repair_records: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+        module_sources: Optional[Dict[str, str]] = None,
+        module_revision: Optional[Dict[str, Any]] = None,
+        cargo_manifest_sections: Optional[Dict[str, Any]] = None,
+        retired_functions: Optional[Dict[str, Dict[str, Any]]] = None,
+        translation_context: Optional[Dict[str, Any]] = None,
     ):
         self.data_manager = data_manager
         self.source_names = source_names
@@ -91,9 +109,24 @@ class TranslationPipeline:
         self.llm_model = llm_model
         self.verifier = verifier
         self.params = params
+        self.project_kind = str(params.get("project_kind", "library") or "library").strip().lower()
         self.ownership_suggestions = ownership_suggestions or {}
         self.excluded_sources: Set[str] = {str(x).strip() for x in (excluded_sources or set()) if str(x).strip()}
+        self.max_prompt_chars = int(params.get("max_prompt_chars", DEFAULT_MAX_PROMPT_LENGTH))
         self.llm_timeout_seconds = int(params.get("llm_timeout_seconds", 180))
+        self.llm_transport_max_retries = max(
+            0,
+            int(params.get("llm_transport_max_retries", params.get("llm_api_max_retries", 2))),
+        )
+        self.llm_transport_retry_backoff_seconds = max(
+            0.0,
+            float(
+                params.get(
+                    "llm_transport_retry_backoff_seconds",
+                    params.get("llm_api_retry_backoff_seconds", 2.0),
+                )
+            ),
+        )
         self.max_stagnant_retries = int(params.get("max_stagnant_retries", 5))
         self.max_func_seconds = int(params.get("max_func_seconds", 1000))
         self.min_func_time_reserve_seconds = int(params.get("min_func_time_reserve_seconds", 15))
@@ -124,15 +157,23 @@ class TranslationPipeline:
             self.style_penalty_unsafe = 0
             self.hard_reject_c_pointers = False
         self.enable_dependency_import_guessing = bool(int(params.get("enable_dependency_import_guessing", 0)))
-        self.fix_editable_function_limit = max(1, int(params.get("fix_editable_function_limit", 4)))
+        self.fix_editable_function_limit = max(1, int(params.get("fix_editable_function_limit", 8)))
         self.fix_readonly_dependency_limit = max(1, int(params.get("fix_readonly_dependency_limit", 12)))
-        self.verify_scope_mode = str(params.get("verify_scope_mode", "archive")).strip().lower()
+        self.verify_scope_mode = str(params.get("verify_scope_mode", "layered")).strip().lower()
         self.verify_full_archive = bool(int(params.get("verify_full_archive", 1)))
         self.owner_scoped_verify = bool(int(params.get("owner_scoped_verify", 1)))
         self.root_cause_first = bool(int(params.get("root_cause_first", 1)))
         self.blocked_fast_fail = bool(int(params.get("blocked_fast_fail", 1)))
         self.source_round_summary_enabled = bool(int(params.get("source_round_summary_enabled", 1)))
         self.no_progress_regen_retries = max(1, int(params.get("no_progress_regen_retries", 4)))
+        self.module_noop_handoff_retries = max(
+            1,
+            int(params.get("module_noop_handoff_retries", 2)),
+        )
+        self.safety_gate_reject_retries = max(
+            1,
+            int(params.get("safety_gate_reject_retries", 2)),
+        )
         self.parse_fail_handoff_retries = max(1, int(params.get("parse_fail_handoff_retries", 2)))
         self.unresolved_symbol_handoff_retries = max(
             1,
@@ -152,6 +193,7 @@ class TranslationPipeline:
         }
         # 0: retry functions in all_error_funcs_content; 1: skip them
         self.skip_failed_functions = bool(int(params.get("skip_failed_functions", 0)))
+        self.enable_llm_response_fallback = bool(int(params.get("enable_llm_response_fallback", 1)))
         self.enable_cc_mini_agent_fallback = bool(
             int(
                 params.get(
@@ -165,6 +207,10 @@ class TranslationPipeline:
         )
         self.swe_regen_assist_max_notes = max(1, int(params.get("swe_regen_assist_max_notes", 3)))
         self.swe_regen_assist_note_max_chars = int(params.get("swe_regen_assist_note_max_chars", 900))
+        self.swe_regen_assist_min_regeneration = max(
+            1,
+            int(params.get("swe_regen_assist_min_regeneration", 2)),
+        )
         self.swe_fast_fallback_on_unresolved_symbol = bool(
             int(params.get("swe_fast_fallback_on_unresolved_symbol", 1))
         )
@@ -178,6 +224,10 @@ class TranslationPipeline:
         self.cc_mini_max_call_attempts = max(
             1,
             int(params.get("cc_mini_max_call_attempts", params.get("swe_max_call_attempts", 2))),
+        )
+        self.cc_mini_no_tool_max_retries = max(
+            0,
+            min(20, int(params.get("cc_mini_no_tool_max_retries", 8))),
         )
         self.cc_mini_config_path = str(params.get("cc_mini_config", "")).strip()
         if not self.cc_mini_config_path:
@@ -211,6 +261,22 @@ class TranslationPipeline:
         self.source_runtime_status: Dict[str, Dict[str, Any]] = source_runtime_status if source_runtime_status is not None else defaultdict(dict)
         self.source_runtime_pass_cache: Dict[str, Any] = source_runtime_pass_cache if source_runtime_pass_cache is not None else {}
         self.repair_records: Dict[str, List[Dict[str, Any]]] = repair_records if repair_records is not None else defaultdict(list)
+        self.retired_functions: Dict[str, Dict[str, Any]] = (
+            retired_functions if retired_functions is not None else {}
+        )
+        self.translation_context: Dict[str, Any] = copy.deepcopy(
+            translation_context or {}
+        )
+        self.translation_context_view = TranslationContextView(
+            self.translation_context
+        )
+        self.module_source_repository = ModuleSourceRepository(
+            module_sources,
+            module_revision,
+            cargo_manifest_sections,
+        )
+        if hasattr(self.verifier, "manifest_sections"):
+            self.verifier.manifest_sections = self.module_source_repository.manifest_snapshot()
         self.total_input_tokens = 0
         self.total_output_tokens = 0
         self.total_tokens = 0
@@ -251,6 +317,385 @@ class TranslationPipeline:
         )
         self._initialize_components()
 
+    def set_translation_context(self, context: Optional[Dict[str, Any]]) -> None:
+        self.translation_context = copy.deepcopy(context or {})
+        self.translation_context_view = TranslationContextView(
+            self.translation_context
+        )
+        if hasattr(self, "prompt_builder"):
+            self.prompt_builder.translation_context_view = self.translation_context_view
+        if hasattr(self, "cc_mini_fallback"):
+            self.cc_mini_fallback.translation_context_view = self.translation_context_view
+
+    def initialize_module_sources(self, archive: Dict[str, Dict[str, str]]) -> None:
+        """Create the first authoritative module revision for a legacy archive."""
+        authoritative_sources = self.module_source_repository.snapshot()
+        if authoritative_sources:
+            derived = self.archive_builder.build_archive_from_module_sources(
+                authoritative_sources,
+                previous_archive=archive,
+            )
+            for source_name, bucket in derived.items():
+                archive[source_name] = bucket
+            self.archive_builder.record_authoritative_module_sources(
+                authoritative_sources,
+                archive,
+            )
+            sync_retirement_registry_from_archive(archive, self.retired_functions)
+            self._refresh_retirement_statuses(archive)
+            return
+        if not archive:
+            return
+        include_files = [
+            source_name
+            for source_name in self.source_names
+            if isinstance(archive.get(source_name), dict)
+        ]
+        if not include_files:
+            include_files = [
+                source_name
+                for source_name, bucket in archive.items()
+                if isinstance(bucket, dict)
+            ]
+        rendered, module_to_source = self.archive_builder._build_module_sources(
+            archive,
+            include_files,
+        )
+        rendered_by_source = {
+            module_to_source[module_name]: module_text
+            for module_name, module_text in rendered.items()
+            if module_name in module_to_source
+        }
+        if rendered_by_source:
+            self.module_source_repository.initialize_from_rendered(
+                rendered_by_source,
+                origin="legacy_checkpoint",
+            )
+            self.archive_builder.record_authoritative_module_sources(
+                rendered_by_source,
+                archive,
+            )
+        sync_retirement_registry_from_archive(archive, self.retired_functions)
+        self._refresh_retirement_statuses(archive)
+
+    def module_source_snapshot(self) -> Dict[str, str]:
+        return self.module_source_repository.snapshot()
+
+    def _canonical_function_ref(self, graph_source: str, value: str) -> str:
+        owner = function_ref_owner(value)
+        name = function_ref_name(value)
+        if not owner and name:
+            resolver = getattr(self.data_manager, "get_source_name_by_func_name", None)
+            if callable(resolver):
+                try:
+                    owner = resolver(
+                        value,
+                        preferred_source=graph_source,
+                        respect_scope=True,
+                    ) or resolver(
+                        value,
+                        preferred_source=graph_source,
+                        respect_scope=False,
+                    )
+                except TypeError:
+                    owner = resolver(value) or ""
+            elif name in getattr(self.data_manager, "func_to_indices", {}):
+                indices = list(self.data_manager.func_to_indices.get(name, []) or [])
+                if len(indices) == 1 and indices[0] < len(self.source_names):
+                    owner = self.source_names[indices[0]]
+        return make_function_ref(owner, name) if owner and name else ""
+
+    def _retirement_notes_for_caller(
+        self,
+        test_source_name: str,
+        caller_ref: str,
+        archive: Dict[str, Dict[str, str]],
+    ) -> List[str]:
+        caller_key = self._canonical_function_ref(test_source_name, caller_ref)
+        if not self.retired_functions:
+            return []
+        if not caller_key:
+            return []
+        caller_owner = function_ref_owner(caller_key)
+        caller_name = function_ref_name(caller_key)
+        caller_code = str((archive.get(caller_owner, {}) or {}).get(caller_name, "") or "")
+        notes: List[str] = []
+        for parent, children in (self.funcs_childs.get(test_source_name, {}) or {}).items():
+            if self._canonical_function_ref(test_source_name, parent) != caller_key:
+                continue
+            for child in children or []:
+                child_key = self._canonical_function_ref(test_source_name, child)
+                metadata = self.retired_functions.get(child_key)
+                if not isinstance(metadata, dict):
+                    continue
+                retired_name = function_ref_name(child_key)
+                if caller_code and not code_references_identifier(caller_code, retired_name):
+                    continue
+                notes.append(
+                    "退休依赖迁移（高优先级）："
+                    f"{function_ref_owner(child_key)}::{retired_name} 已进入 "
+                    f"{metadata.get('status', RETIREMENT_PENDING)}。"
+                    f"原因：{metadata.get('reason', '')} "
+                    f"调用方动作：{metadata.get('caller_action', '')} "
+                    "当前函数不得调用、取地址或重新实现该退休函数；请按调用方动作改写。"
+                )
+        return list(dict.fromkeys(notes))
+
+    def _refresh_retirement_statuses(
+        self,
+        archive: Dict[str, Dict[str, str]],
+        *,
+        allow_finalize: bool = False,
+    ) -> None:
+        for retired_key, metadata in list(self.retired_functions.items()):
+            if not isinstance(metadata, dict):
+                continue
+            retired_owner = function_ref_owner(retired_key)
+            retired_name = function_ref_name(retired_key)
+            blockers: Set[str] = set()
+            for graph_source, funcs_child in (self.funcs_childs or {}).items():
+                for parent, children in (funcs_child or {}).items():
+                    child_keys = {
+                        self._canonical_function_ref(graph_source, child)
+                        for child in (children or [])
+                    }
+                    if retired_key not in child_keys:
+                        continue
+                    parent_key = self._canonical_function_ref(graph_source, parent)
+                    if not parent_key or parent_key == retired_key:
+                        continue
+                    parent_owner = function_ref_owner(parent_key)
+                    parent_name = function_ref_name(parent_key)
+                    parent_code = str(
+                        (archive.get(parent_owner, {}) or {}).get(parent_name, "") or ""
+                    )
+                    if not parent_code or code_references_identifier(parent_code, retired_name):
+                        blockers.add(parent_key)
+            previous_status = str(metadata.get("status", "") or RETIREMENT_PENDING)
+            next_status = (
+                RETIREMENT_PENDING
+                if blockers
+                else RETIREMENT_FINAL
+                if allow_finalize or previous_status == RETIREMENT_FINAL
+                else RETIREMENT_PENDING
+            )
+            metadata["status"] = next_status
+            metadata["blockers"] = sorted(blockers)
+            if previous_status != next_status:
+                self.logger.info(
+                    f"[FUNCTION-RETIRE-STATUS] {retired_owner}:{retired_name} "
+                    f"{previous_status}->{next_status} blockers={len(blockers)}"
+                )
+
+    def _retirement_blocking_callers(
+        self,
+        test_source_name: str,
+        archive: Dict[str, Dict[str, str]],
+    ) -> List[str]:
+        callers: List[str] = []
+        seen: Set[str] = set()
+        for parent in (self.funcs_childs.get(test_source_name, {}) or {}):
+            parent_key = self._canonical_function_ref(test_source_name, parent)
+            if not parent_key or parent_key in seen:
+                continue
+            if self._retirement_notes_for_caller(test_source_name, parent_key, archive):
+                seen.add(parent_key)
+                callers.append(parent_key)
+        return callers
+
+    def sync_archive_from_module_revision(
+        self,
+        archive: Dict[str, Dict[str, str]],
+    ) -> List[str]:
+        """Refresh a working archive from the authoritative module revision.
+
+        Function-level results are a compatibility view.  The module repository
+        is the only complete cross-module state, so accepted SWE/CC-MINI edits
+        must be projected back before the next verifier or scheduler consumes
+        the archive.
+        """
+        authoritative_sources = self.module_source_repository.snapshot()
+        if not authoritative_sources or not isinstance(archive, dict):
+            return []
+
+        derived = self.archive_builder.build_archive_from_module_sources(
+            authoritative_sources,
+            previous_archive=archive,
+        )
+        changed_sources: List[str] = []
+        for source_name, bucket in derived.items():
+            if archive.get(source_name) != bucket:
+                changed_sources.append(source_name)
+            archive[source_name] = copy.deepcopy(bucket)
+        self.archive_builder.record_authoritative_module_sources(
+            authoritative_sources,
+            archive,
+        )
+        sync_retirement_registry_from_archive(archive, self.retired_functions)
+        return changed_sources
+
+    def validate_archive_candidate_persistence(
+        self,
+        before_archive: Dict[str, Dict[str, str]],
+        after_archive: Dict[str, Dict[str, str]],
+        include_files: List[str],
+    ) -> str:
+        """Reject silent AST deletion before spending a Cargo verification."""
+        if not isinstance(before_archive, dict) or not isinstance(after_archive, dict):
+            return ""
+        ordered_sources = list(
+            dict.fromkeys(
+                list(include_files) + list(before_archive) + list(after_archive)
+            )
+        )
+        changed_sources = [
+            source_name
+            for source_name in ordered_sources
+            if before_archive.get(source_name) != after_archive.get(source_name)
+            and source_name in before_archive
+            and source_name in after_archive
+        ]
+        if not changed_sources:
+            return ""
+
+        before_modules, before_owners = self.archive_builder._build_module_sources(
+            before_archive,
+            changed_sources,
+        )
+        after_modules, after_owners = self.archive_builder._build_module_sources(
+            after_archive,
+            changed_sources,
+        )
+        before_sources = {
+            before_owners[module_name]: module_text
+            for module_name, module_text in before_modules.items()
+            if module_name in before_owners
+        }
+        after_sources = {
+            after_owners[module_name]: module_text
+            for module_name, module_text in after_modules.items()
+            if module_name in after_owners
+        }
+        if not before_sources or not after_sources:
+            return ""
+
+        preview = ModuleSourceRepository()
+        preview.initialize_from_rendered(before_sources, origin="candidate_preflight")
+        replacement_limits = {
+            source_name: max(
+                1,
+                len(before_archive.get(source_name, {}))
+                + len(after_archive.get(source_name, {})),
+            )
+            for source_name in changed_sources
+        }
+        result = preview.commit_candidate(
+            after_sources,
+            allowed_function_replacements=replacement_limits,
+            allowed_item_deletions=self.archive_builder.candidate_module_repair_deletions(
+                after_archive
+            ),
+            allow_private_use_binding_deletions=True,
+            origin="candidate_preflight",
+            verified=False,
+        )
+        return "" if result.ok else result.message
+
+    def module_revision_metadata(self) -> Dict[str, object]:
+        return self.module_source_repository.metadata()
+
+    def cargo_manifest_sections_snapshot(self) -> Dict[str, object]:
+        return self.module_source_repository.manifest_snapshot()
+
+    def commit_pretranslation_manifest(
+        self,
+        manifest_sections: Dict[str, object],
+    ):
+        """Commit a Cargo manifest only after its dependency probe passed."""
+
+        result = self.module_source_repository.commit_candidate(
+            {},
+            manifest_sections=copy.deepcopy(manifest_sections),
+            origin="pretranslation_discovery",
+            verified=True,
+        )
+        if result.ok and hasattr(self.verifier, "manifest_sections"):
+            self.verifier.manifest_sections = (
+                self.module_source_repository.manifest_snapshot()
+            )
+        return result
+
+    def commit_archive_revision(
+        self,
+        archive: Dict[str, Dict[str, str]],
+        *,
+        include_files: List[str],
+        origin: str,
+        manifest_sections: Optional[Dict[str, object]] = None,
+        allowed_function_replacements: Optional[Dict[str, int]] = None,
+        allow_private_use_binding_deletions: bool = True,
+        allow_function_identity_deletions: bool = False,
+        expected_parent_revision_id: Optional[str] = None,
+    ):
+        """Commit verified archive content as complete authoritative modules."""
+        staged_manifest = None
+        if hasattr(self, "cc_mini_fallback"):
+            staged_manifest = self.cc_mini_fallback.candidate_manifest_sections(
+                archive
+            )
+        if manifest_sections is None and staged_manifest is not None:
+            manifest_sections = staged_manifest
+        accepted_sources = None
+        if hasattr(self, "cc_mini_fallback"):
+            accepted_sources = self.cc_mini_fallback.candidate_module_sources(archive)
+        rendered, module_to_source = self.archive_builder._build_module_sources(
+            archive,
+            include_files,
+        )
+        rendered_by_source = {
+            module_to_source[module_name]: module_text
+            for module_name, module_text in rendered.items()
+            if module_name in module_to_source
+        }
+        committed_sources = dict(rendered_by_source)
+        if accepted_sources:
+            committed_sources.update(accepted_sources)
+        result = self.module_source_repository.commit_candidate(
+            committed_sources,
+            accepted_sources=accepted_sources,
+            expected_parent_revision_id=expected_parent_revision_id,
+            allowed_function_replacements=allowed_function_replacements,
+            allowed_item_deletions=self.archive_builder.candidate_module_repair_deletions(
+                archive
+            ),
+            allow_private_use_binding_deletions=allow_private_use_binding_deletions,
+            allow_function_identity_deletions=allow_function_identity_deletions,
+            manifest_sections=manifest_sections,
+            origin=origin,
+            verified=True,
+        )
+        if result.ok and staged_manifest is not None:
+            self.cc_mini_fallback.discard_candidate_manifest_sections(archive)
+        if result.ok and accepted_sources is not None:
+            self.cc_mini_fallback.discard_candidate_module_sources(archive)
+        if result.ok:
+            self.archive_builder.discard_module_repair_deletions(archive)
+        if result.ok:
+            derived = self.archive_builder.build_archive_from_module_sources(
+                committed_sources,
+                previous_archive=archive,
+            )
+            for source_name, bucket in derived.items():
+                archive[source_name] = bucket
+            self.archive_builder.record_authoritative_module_sources(
+                committed_sources,
+                archive,
+            )
+            sync_retirement_registry_from_archive(archive, self.retired_functions)
+            if hasattr(self.verifier, "manifest_sections"):
+                self.verifier.manifest_sections = self.module_source_repository.manifest_snapshot()
+        return result
+
     def _initialize_components(self) -> None:
         """Create concrete modules and inject only the dependencies they use.
 
@@ -269,7 +714,13 @@ class TranslationPipeline:
             verifier=self.verifier,
         )
         self.cc_mini_fallback = CcMiniFallbackCoordinator()
-        self.function_worker = FunctionTranslationWorker(logger=self.logger)
+        self.function_worker = FunctionTranslationWorker(
+            logger=self.logger,
+            module_revision_committer=self.commit_archive_revision,
+            module_revision_resolver=self.module_revision_metadata,
+            manifest_sections_resolver=self.cc_mini_fallback.candidate_manifest_sections,
+            manifest_sections_snapshot=self.cargo_manifest_sections_snapshot,
+        )
         self.candidate_selector = None
 
         self._wire_archive_builder()
@@ -307,10 +758,14 @@ class TranslationPipeline:
         self._bind_methods(
             self.archive_builder,
             {
+                "_candidate_manifest_sections": self.cc_mini_fallback.candidate_manifest_sections,
+                "_candidate_module_sources": self.cc_mini_fallback.candidate_module_sources,
+                "_cargo_manifest_sections_snapshot": self.cargo_manifest_sections_snapshot,
                 "_collect_source_dependency_sources": self.prompt_builder._collect_source_dependency_sources,
                 "_extract_editable_function_directives": self.prompt_builder._extract_editable_function_directives,
                 "_find_forbidden_c_pointer_tokens": self._find_forbidden_c_pointer_tokens,
                 "_is_cycle_placeholder_function": self.scheduler._is_cycle_placeholder_function,
+                "_stage_candidate_manifest_sections": self.cc_mini_fallback.stage_candidate_manifest_sections,
             },
         )
 
@@ -327,6 +782,7 @@ class TranslationPipeline:
                 "ablation_no_constraints",
                 "fix_editable_function_limit",
                 "fix_readonly_dependency_limit",
+                "translation_context_view",
             ],
         )
         self._bind_methods(
@@ -366,6 +822,7 @@ class TranslationPipeline:
                 "_build_module_sources": self.archive_builder._build_module_sources,
                 "_clip_text": self._clip_text,
                 "_is_test_source": self.archive_builder._is_test_source,
+                "manifest_sections_resolver": self.cc_mini_fallback.candidate_manifest_sections,
             },
         )
 
@@ -411,6 +868,7 @@ class TranslationPipeline:
                 "_is_test_source": self.archive_builder._is_test_source,
                 "_mark_module_start": self._mark_module_start,
                 "_run_source_runtime_check_after_completion": self._run_source_runtime_check_after_completion,
+                "_retirement_blocking_callers": self._retirement_blocking_callers,
                 "process_func": self.process_func,
             },
         )
@@ -432,6 +890,9 @@ class TranslationPipeline:
                 "swe_regen_assist_max_notes",
                 "swe_regen_assist_note_max_chars",
                 "project_dependency_overrides",
+                "params",
+                "data_manager",
+                "translation_context_view",
             ],
         )
         self._bind_methods(
@@ -471,6 +932,7 @@ class TranslationPipeline:
             temperature_step=self.multi_candidate_temperature_step,
             max_temperature=self.multi_candidate_max_temperature,
             hard_reject_c_pointers=self.hard_reject_c_pointers,
+            manifest_sections_resolver=self.cc_mini_fallback.candidate_manifest_sections,
         )
 
     def _wire_function_worker(self) -> None:
@@ -488,24 +950,31 @@ class TranslationPipeline:
                 "ablation_disable_feedback_loop",
                 "hard_reject_c_pointers",
                 "max_func_seconds",
+                "max_prompt_chars",
                 "min_llm_timeout_seconds",
                 "max_verify_invocations_per_func",
                 "multi_candidate_count",
                 "fix_multi_candidate_count",
+                "fix_editable_function_limit",
                 "no_progress_regen_retries",
+                "module_noop_handoff_retries",
+                "safety_gate_reject_retries",
                 "max_stagnant_retries",
                 "parse_fail_handoff_retries",
                 "unresolved_symbol_handoff_retries",
+                "enable_llm_response_fallback",
                 "enable_cc_mini_agent_fallback",
                 "enable_swe_regen_assist",
                 "swe_fast_fallback_on_unresolved_symbol",
                 "swe_regen_assist_max_notes",
                 "swe_regen_assist_note_max_chars",
+                "swe_regen_assist_min_regeneration",
                 "verify_full_archive",
                 "pending_accepted",
                 "runtime_status",
                 "source_runtime_status",
                 "repair_records",
+                "retired_functions",
                 "_cycle_probe_stub_plan",
                 "_cycle_placeholder_active",
                 "_cycle_placeholder_marker",
@@ -515,6 +984,11 @@ class TranslationPipeline:
             self.function_worker,
             {
                 "_apply_response_to_archive": self.archive_builder._apply_response_to_archive,
+                "_candidate_module_repair_deletions": self.archive_builder.candidate_module_repair_deletions,
+                "_consume_structured_scope_drop_notes": self.archive_builder.consume_structured_scope_drop_notes,
+                "_discard_module_repair_deletions": self.archive_builder.discard_module_repair_deletions,
+                "_discard_candidate_manifest_sections": self.cc_mini_fallback.discard_candidate_manifest_sections,
+                "_discard_candidate_module_sources": self.cc_mini_fallback.discard_candidate_module_sources,
                 "_attempt_cc_mini_agent_fallback": self.cc_mini_fallback._attempt_cc_mini_agent_fallback,
                 "_attempt_cc_mini_agent_regen_assist": self.cc_mini_fallback._attempt_cc_mini_agent_regen_assist,
                 "_auto_alias_missing_test_values": self.auto_repair._auto_alias_missing_test_values,
@@ -525,6 +999,7 @@ class TranslationPipeline:
                 "_build_fix_prompt": self.prompt_builder._build_fix_prompt,
                 "_build_failure_record": self.verification_flow._build_failure_record,
                 "_build_initial_prompt_context": self.prompt_builder._build_initial_prompt_context,
+                "_build_module_sources": self.archive_builder._build_module_sources,
                 "_build_readonly_dependency_signature_hints": self.prompt_builder._build_readonly_dependency_signature_hints,
                 "_call_llm_logged": self._call_llm_logged,
                 "_clip_text": self._clip_text,
@@ -536,6 +1011,8 @@ class TranslationPipeline:
                 "_compose_regen_prompt_with_swe_notes": self.cc_mini_fallback._compose_regen_prompt_with_swe_notes,
                 "_compute_llm_timeout": self._compute_llm_timeout,
                 "_extract_diagnostic_codes": self.prompt_builder._extract_diagnostic_codes,
+                "_extract_function_signature": self.prompt_builder._extract_function_signature,
+                "_extract_direct_callees_from_c_body": self._extract_direct_callees_from_c_body,
                 "_extract_editable_function_directives": self.prompt_builder._extract_editable_function_directives,
                 "_extract_swe_handoff_directive": self.prompt_builder._extract_swe_handoff_directive,
                 "_fallback_model_name": self._fallback_model_name,
@@ -552,12 +1029,15 @@ class TranslationPipeline:
                 "_is_unresolved_symbol_failure": self.prompt_builder._is_unresolved_symbol_failure,
                 "_is_verify_timeout": self._is_verify_timeout,
                 "_normalize_feedback_signature": self.prompt_builder._normalize_feedback_signature,
+                "_retirement_notes_for_caller": self._retirement_notes_for_caller,
                 "_reconcile_editable_functions": self.prompt_builder._reconcile_editable_functions,
                 "_refresh_cycle_placeholder_state": self.scheduler._refresh_cycle_placeholder_state,
                 "_remaining_func_seconds": self._remaining_func_seconds,
                 "_resolve_verify_scopes": self.verification_flow._resolve_verify_scopes,
                 "_run_test_module_with_optional_swe_repair": self.cc_mini_fallback._run_test_module_with_optional_swe_repair,
                 "_strip_cargo_check_raw": self.verification_flow._strip_cargo_check_raw,
+                "_sync_archive_from_module_revision": self.sync_archive_from_module_revision,
+                "_validate_archive_candidate_persistence": self.validate_archive_candidate_persistence,
                 "_verify_archive_with_strategy": self.verification_flow._verify_archive_with_strategy,
             },
         )
@@ -586,12 +1066,16 @@ class TranslationPipeline:
             all_error_funcs_content=all_error_funcs_content,
             once_retry_count_dict=once_retry_count_dict,
         )
+        sync_retirement_registry_from_archive(results, self.retired_functions)
+        self._refresh_retirement_statuses(results)
 
     def _fingerprint_source_runtime_archive(
         self,
         archive: Dict[str, Dict[str, str]],
         include_files: List[str],
     ) -> str:
+        sync_retirement_registry_from_archive(archive, self.retired_functions)
+        self._refresh_retirement_statuses(archive)
         export_sources = sorted(
             name for name in (archive or {}).keys() if not self.archive_builder._is_test_source(name)
         )
@@ -600,6 +1084,11 @@ class TranslationPipeline:
         )
         render_sources = export_sources + test_sources
         module_sources, module_to_source = self.archive_builder._build_module_sources(archive, render_sources)
+        candidate_manifest = self.cc_mini_fallback.candidate_manifest_sections(
+            archive
+        )
+        if candidate_manifest is None:
+            candidate_manifest = self.cargo_manifest_sections_snapshot()
         payload = {
             "version": 1,
             "mode": "source_complete",
@@ -608,6 +1097,8 @@ class TranslationPipeline:
             "export_sources": export_sources,
             "test_sources": test_sources,
             "dependency_overrides": dict(sorted(self.project_dependency_overrides.items())),
+            "cargo_manifest_sections": candidate_manifest,
+            "retired_functions": retirement_fingerprint_payload(self.retired_functions),
             "modules": [
                 {
                     "module": module_name,
@@ -679,6 +1170,23 @@ class TranslationPipeline:
             return
         if not self.archive_builder._is_test_source(test_source_name):
             return
+        if self.project_kind == "executable" and not bool(getattr(self.data_manager, "has_test", True)):
+            message = "source runtime check skipped: executable project without test_dir uses final blackbox acceptance"
+            self.runtime_status.setdefault(test_source_name, {})["__source_complete__"] = {
+                "status": "source_runtime_skipped_executable_blackbox",
+                "test_source": test_source_name,
+                "message": message,
+            }
+            self.source_runtime_status[test_source_name] = {
+                "status": "source_runtime_skipped_executable_blackbox",
+                "failed": 0,
+                "passed": 0,
+                "message": message,
+            }
+            self.logger.info(f"[SOURCE-RUNTIME-SKIP] {test_source_name} reason={message}")
+            if self.checkpoint_hook:
+                self.checkpoint_hook()
+            return
 
         include_files = list(getattr(self.data_manager, "all_include_files", []) or [])
         if test_source_name not in include_files:
@@ -733,6 +1241,7 @@ class TranslationPipeline:
             self.logger.info(
                 f"[SOURCE-RUNTIME-SKIP-CACHED-PASS] {test_source_name} fingerprint={runtime_fingerprint}"
             )
+            self._refresh_retirement_statuses(results, allow_finalize=True)
             if self.checkpoint_hook:
                 self.checkpoint_hook()
             return
@@ -745,6 +1254,16 @@ class TranslationPipeline:
             include_files=include_files,
             archive=runtime_before,
         )
+        if ok and runtime_archive:
+            module_commit = self.commit_archive_revision(
+                runtime_archive,
+                include_files=list(runtime_archive.keys()),
+                origin="source_runtime_repair",
+            )
+            if not module_commit.ok:
+                ok = False
+                message = module_commit.message
+                runtime_archive = None
         status = "source_runtime_passed" if ok else "source_runtime_failed"
         self.runtime_status.setdefault(test_source_name, {})["__source_complete__"] = {
             "status": status,
@@ -782,6 +1301,11 @@ class TranslationPipeline:
             runtime_fingerprint = self._fingerprint_source_runtime_archive(runtime_archive, full_runtime_files)
 
         if ok:
+            self._refresh_retirement_statuses(results, allow_finalize=True)
+            runtime_fingerprint = self._fingerprint_source_runtime_archive(
+                runtime_archive or runtime_before,
+                list(runtime_archive.keys()) if runtime_archive else include_files,
+            )
             self._record_source_runtime_pass_cache(
                 fingerprint=runtime_fingerprint,
                 test_source_name=test_source_name,
@@ -814,8 +1338,13 @@ class TranslationPipeline:
         self,
         archive: Dict[str, Dict[str, str]],
         include_files: Optional[List[str]] = None,
+        sources_to_sync: Optional[List[str]] = None,
     ) -> Dict[str, Dict[str, str]]:
-        return self.archive_builder.sync_archive_imports(archive, include_files=include_files)
+        return self.archive_builder.sync_archive_imports(
+            archive,
+            include_files=include_files,
+            sources_to_sync=sources_to_sync,
+        )
 
     def export_archive_to_project(
         self,
@@ -845,6 +1374,33 @@ class TranslationPipeline:
             crate_name=crate_name,
         )
 
+    def export_archive_to_executable_project(
+        self,
+        archive: Dict[str, Dict[str, str]],
+        include_files: List[str],
+        output_project_path: str,
+        crate_name: str = "translation_export",
+        entry_source: str = "main",
+        main_signature: Optional[Dict[str, str]] = None,
+        binary_wrapper_source: Optional[str] = None,
+    ) -> Tuple[bool, str]:
+        staged = self.cc_mini_fallback.candidate_manifest_sections(archive)
+        previous = self.verifier.manifest_sections
+        try:
+            if staged is not None:
+                self.verifier.manifest_sections = copy.deepcopy(staged)
+            return self.project_exporter.export_archive_to_executable_project(
+                archive=archive,
+                include_files=include_files,
+                output_project_path=output_project_path,
+                crate_name=crate_name,
+                entry_source=entry_source,
+                main_signature=main_signature,
+                binary_wrapper_source=binary_wrapper_source,
+            )
+        finally:
+            self.verifier.manifest_sections = previous
+
     def _is_test_source(self, source_name: str) -> bool:
         return self.archive_builder._is_test_source(source_name)
 
@@ -867,8 +1423,84 @@ class TranslationPipeline:
         return (
             text.startswith("请求超时:")
             or text.startswith("请求出错:")
+            or text.startswith("请求出错：")
+            or text.startswith("请求失败")
+            or text.startswith("Error:")
             or text.startswith("不支持的模型:")
         )
+
+    @staticmethod
+    def _is_retryable_llm_transport_error(response: str) -> bool:
+        text = (response or "").strip()
+        if not text:
+            return True
+        if text == CONTEXT_LENGTH_EXCEEDED:
+            return False
+        if not TranslationPipeline._is_llm_transport_error(text):
+            return False
+
+        lower = text.lower()
+        if text.startswith("不支持的模型:"):
+            return False
+        non_retry_markers = (
+            "arrearage",
+            "overdue-payment",
+            "invalid_api_key",
+            "invalid api key",
+            "incorrect api key",
+            "api_key is not set",
+            "api key is not set",
+            "access denied",
+            "permission denied",
+            "unauthorized",
+            "authentication",
+            "billing",
+            "insufficient_quota",
+            "quota exceeded",
+            "error code: 400",
+            "status code: 400",
+            "bad request",
+            "401",
+            "403",
+        )
+        if any(marker in lower for marker in non_retry_markers):
+            return False
+
+        if text.startswith("请求超时:"):
+            return True
+        if not (
+            text.startswith("请求出错:")
+            or text.startswith("请求出错：")
+            or "error" in lower
+            or "timeout" in lower
+            or "timed out" in lower
+        ):
+            return False
+
+        retry_markers = (
+            "429",
+            "rate limit",
+            "too many requests",
+            "timeout",
+            "timed out",
+            "temporar",
+            "connection",
+            "network",
+            "proxy",
+            "socks",
+            "remote end closed",
+            "service unavailable",
+            "gateway",
+            "internal server error",
+            "模型返回空响应",
+            "empty response",
+        )
+        if any(marker in lower for marker in retry_markers):
+            return True
+        if re.search(r"\b5\d\d\b", lower):
+            return True
+
+        return text.startswith("请求出错:") or text.startswith("请求出错：")
 
     @staticmethod
     def _is_verify_timeout(verify_result) -> bool:
@@ -1108,55 +1740,108 @@ class TranslationPipeline:
         candidate_count: int = 1,
         response_format: str = "text",
     ) -> Tuple[str, str, Dict[str, int]]:
-        chat_id = self._next_chat_id()
-        self.logger.info(
-            f"[LLM-CALL] {test_source_name}:{func_name} stage={stage} chat_id={chat_id} model={llm_model} "
-            f"temp={temperature:.2f} timeout={timeout_seconds}s candidate={candidate_index}/{candidate_count} "
-            f"prompt_chars={len(prompt or '')}"
-        )
-        llm_start = time.time()
-        response_payload = generate_response(
-            prompt,
-            llm_model,
-            temperature=temperature,
-            response_format=response_format,
-            timeout_seconds=timeout_seconds,
-            return_usage=True,
-        )
-        if isinstance(response_payload, dict):
-            response = str(response_payload.get("content", "") or "")
-            usage = response_payload.get("usage", {}) or {}
-        else:
-            response = str(response_payload or "")
-            usage = {}
-        usage_dict = {
-            "prompt_tokens": int(usage.get("prompt_tokens", 0) or 0),
-            "completion_tokens": int(usage.get("completion_tokens", 0) or 0),
-            "total_tokens": int(usage.get("total_tokens", 0) or 0),
-        }
-        self._accumulate_token_usage(source_name, usage_dict)
-        elapsed_seconds = time.time() - llm_start
-        self._append_chat_log(
-            chat_id=chat_id,
-            stage=stage,
-            test_source_name=test_source_name,
-            source_name=source_name,
-            func_name=func_name,
-            llm_model=llm_model,
-            temperature=temperature,
-            timeout_seconds=timeout_seconds,
-            response_format=response_format,
-            prompt=prompt,
-            response=response,
-            elapsed_seconds=elapsed_seconds,
-            candidate_index=candidate_index,
-            candidate_count=candidate_count,
-        )
-        self.logger.info(
-            f"[LLM-CALL-RESP] {test_source_name}:{func_name} stage={stage} chat_id={chat_id} elapsed={elapsed_seconds:.1f}s "
-            f"response_chars={len(response) if response else 0}"
-        )
-        return response, chat_id, usage_dict
+        max_attempts = 1 + max(0, int(getattr(self, "llm_transport_max_retries", 0) or 0))
+        backoff_seconds = max(0.0, float(getattr(self, "llm_transport_retry_backoff_seconds", 0.0) or 0.0))
+
+        call_deadline=time.monotonic()+max(0.0,float(timeout_seconds))
+        for attempt_index in range(1, max_attempts + 1):
+            remaining=max(0.001,call_deadline-time.monotonic())
+            chat_id = self._next_chat_id()
+            self.logger.info(
+                f"[LLM-CALL] {test_source_name}:{func_name} stage={stage} chat_id={chat_id} model={llm_model} "
+                f"temp={temperature:.2f} timeout={timeout_seconds}s candidate={candidate_index}/{candidate_count} "
+                f"attempt={attempt_index}/{max_attempts} prompt_chars={len(prompt or '')}"
+            )
+            llm_start = time.time()
+            response_payload = generate_response(
+                prompt,
+                llm_model,
+                temperature=temperature,
+                response_format=response_format,
+                max_prompt_length=self.max_prompt_chars,
+                timeout_seconds=remaining,
+                return_usage=True,
+            )
+            if isinstance(response_payload, dict):
+                response = str(response_payload.get("content", "") or "")
+                usage = response_payload.get("usage", {}) or {}
+                response_error = response_payload.get("error", {}) or {}
+            else:
+                response = str(response_payload or "")
+                usage = {}
+                response_error = {}
+            usage_dict = {
+                "prompt_tokens": int(usage.get("prompt_tokens", 0) or 0),
+                "completion_tokens": int(usage.get("completion_tokens", 0) or 0),
+                "total_tokens": int(usage.get("total_tokens", 0) or 0),
+            }
+            self._accumulate_token_usage(source_name, usage_dict)
+            elapsed_seconds = time.time() - llm_start
+            chat_stage = stage if max_attempts == 1 else f"{stage}:attempt-{attempt_index}/{max_attempts}"
+            self._append_chat_log(
+                chat_id=chat_id,
+                stage=chat_stage,
+                test_source_name=test_source_name,
+                source_name=source_name,
+                func_name=func_name,
+                llm_model=llm_model,
+                temperature=temperature,
+                timeout_seconds=timeout_seconds,
+                response_format=response_format,
+                prompt=prompt,
+                response=response,
+                elapsed_seconds=elapsed_seconds,
+                candidate_index=candidate_index,
+                candidate_count=candidate_count,
+            )
+            self.logger.info(
+                f"[LLM-CALL-RESP] {test_source_name}:{func_name} stage={stage} chat_id={chat_id} "
+                f"attempt={attempt_index}/{max_attempts} elapsed={elapsed_seconds:.1f}s "
+                f"response_chars={len(response) if response else 0}"
+            )
+            if isinstance(response_error, dict) and response_error.get("type") == "context_length_exceeded":
+                self.logger.warning(
+                    f"[LLM-CONTEXT-LIMIT] {test_source_name}:{func_name} stage={stage} chat_id={chat_id} "
+                    f"prompt_chars={int(response_error.get('prompt_chars', len(prompt or '')) or 0)} "
+                    f"max_prompt_chars={int(response_error.get('max_prompt_chars', 0) or 0)} "
+                    f"over_by_chars={int(response_error.get('over_by_chars', 0) or 0)}"
+                )
+                return response, chat_id, usage_dict
+
+            structured_error=isinstance(response_error,dict) and bool(response_error)
+            if structured_error:
+                self.logger.warning("[LLM-API-ERROR] "+json.dumps({
+                    "chat_id":chat_id,"source":source_name,"function":func_name,"stage":stage,
+                    "error_type":response_error.get("type"),"http_status":response_error.get("http_status"),
+                    "code":response_error.get("code"),"request_id":response_error.get("request_id"),
+                    "retryable":response_error.get("retryable",False),
+                    "retry_after_seconds":response_error.get("retry_after_seconds"),
+                },ensure_ascii=False))
+            retryable=(response_error.get("retryable") is True if structured_error
+                else self._is_retryable_llm_transport_error(response))
+            if attempt_index < max_attempts and retryable:
+                delay = backoff_seconds * (2 ** (attempt_index-1))
+                suggested=response_error.get("retry_after_seconds") if structured_error else None
+                if isinstance(suggested,(int,float)) and not isinstance(suggested,bool) and math.isfinite(suggested):
+                    delay=max(delay,max(0.0,float(suggested)))
+                if delay>0:
+                    delay+=random.uniform(0,min(1.0,delay*0.1))
+                if delay >= call_deadline-time.monotonic():
+                    self.logger.warning(f"[LLM-API-RETRY-BUDGET] chat_id={chat_id} wait={delay:.2f}s exceeds remaining call budget; no retry")
+                    return response,chat_id,usage_dict
+                reason = self._clip_text(response, 180).replace("\n", "\\n")
+                self.logger.warning(
+                    f"[LLM-CALL-RETRY] {test_source_name}:{func_name} stage={stage} chat_id={chat_id} "
+                    f"attempt={attempt_index}/{max_attempts} next_attempt={attempt_index + 1}/{max_attempts} "
+                    f"backoff={delay:.1f}s reason={reason}"
+                )
+                if delay > 0:
+                    time.sleep(delay)
+                continue
+
+            return response, chat_id, usage_dict
+
+        return "", "", {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
 
     @staticmethod
@@ -1168,6 +1853,9 @@ class TranslationPipeline:
         patterns = (
             (r"(?:^|[^A-Za-z0-9_])(?:libc|std::ffi|core::ffi|ffi)::c_void\b", "c_void(any namespace)"),
             (r"\bvoid\s*\*", "void*"),
+            (r"\bunsafe\b", "unsafe"),
+            (r"\bextern\s*\"C\"", 'extern "C"'),
+            (r"\*(?:mut|const)\b", "raw pointer"),
         )
         hits: List[str] = []
         for pattern, label in patterns:
@@ -1211,6 +1899,8 @@ class TranslationPipeline:
         remaining_verify_budget: int,
         stage: str,
         allowed_function_names: Optional[Set[str]] = None,
+        module_repair_context=None,
+        structured_context=None,
     ) -> Tuple[str, str, int]:
         return self.candidate_selector.select(
             prompt=prompt,
@@ -1227,6 +1917,8 @@ class TranslationPipeline:
             remaining_verify_budget=remaining_verify_budget,
             stage=stage,
             allowed_function_names=allowed_function_names,
+            module_repair_context=module_repair_context,
+            structured_context=structured_context,
         )
 
 
@@ -1322,6 +2014,7 @@ class TranslationPipeline:
                 command_timeout=self.cc_mini_agent_command_timeout,
                 run_log_path=self.run_log_path,
                 max_call_attempts=self.cc_mini_max_call_attempts,
+                no_tool_max_retries=self.cc_mini_no_tool_max_retries,
             )
         except Exception as exc:
             self.logger.info(
@@ -1348,16 +2041,19 @@ class TranslationPipeline:
         test_source_name: str,
         func_name: str,
     ) -> List[str]:
-        cache_key = (test_source_name, func_name)
+        current_name = function_ref_name(func_name)
+        current_owner = function_ref_owner(func_name) or test_source_name
+        cache_key = (test_source_name, f"{current_owner}#{current_name}")
         cached = self._heuristic_direct_callee_cache.get(cache_key)
         if cached is not None:
             return list(cached)
 
         source_context = ""
-        if test_source_name in self.source_names:
-            source_idx = self.source_names.index(test_source_name)
+        source_owner = current_owner if current_owner in self.source_names else test_source_name
+        if source_owner in self.source_names:
+            source_idx = self.source_names.index(source_owner)
             source_bucket = self.data_manager.data[source_idx] if 0 <= source_idx < len(self.data_manager.data) else {}
-            source_context = (source_bucket.get(func_name, "") or "")
+            source_context = (source_bucket.get(current_name, "") or "")
 
         if not source_context:
             # Prefer current include scope to avoid same-name function cross-source contamination.
@@ -1382,7 +2078,33 @@ class TranslationPipeline:
             "typeof",
             "assert",
         }
-        known_functions = set(getattr(self.data_manager, "func_to_indices", {}).keys())
+        known_functions = {
+            function_ref_name(candidate)
+            for candidate in getattr(self.data_manager, "func_to_indices", {}).keys()
+        }
+
+        def qualify_callee(name: str) -> str:
+            resolver = getattr(self.data_manager, "get_source_name_by_func_name", None)
+            owner = ""
+            if callable(resolver):
+                try:
+                    # Prefer a definition in the caller's C source. Helpers
+                    # with common names often exist in several test modules.
+                    owner = resolver(
+                        name,
+                        preferred_source=current_owner,
+                        respect_scope=True,
+                    ) or ""
+                except TypeError:
+                    owner = resolver(name) or ""
+            if not owner:
+                indices = list(
+                    getattr(self.data_manager, "func_to_indices", {}).get(name, []) or []
+                )
+                if len(indices) == 1 and indices[0] < len(self.source_names):
+                    owner = self.source_names[indices[0]]
+            return make_function_ref(owner, name) if owner else ""
+
         hinted: List[str] = []
         seen: Set[str] = set()
         text = source_context
@@ -1408,12 +2130,14 @@ class TranslationPipeline:
             if j < n and text[j] == "(":
                 if (
                     ident not in skip_tokens
-                    and ident != func_name
+                    and ident != current_name
                     and ident in known_functions
                     and ident not in seen
                 ):
-                    hinted.append(ident)
-                    seen.add(ident)
+                    qualified = qualify_callee(ident)
+                    if qualified:
+                        hinted.append(qualified)
+                        seen.add(ident)
 
             i = max(i, j)
 

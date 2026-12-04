@@ -1,4 +1,6 @@
 from __future__ import annotations
+
+import json
 import time
 from typing import TYPE_CHECKING, Any, Iterator
 from .config import DEFAULT_MODEL, default_max_tokens_for_model, resolve_model
@@ -13,6 +15,8 @@ if TYPE_CHECKING:
 
 _MAX_RETRIES = 5
 _RETRY_BACKOFF = (1, 3, 5, 10, 30)
+_DEFAULT_NO_TOOL_MAX_RETRIES = 8
+_MAX_NO_TOOL_RETRIES = 20
 
 # Guardrail for tool outputs appended into conversation context.
 # Prevents very large tool responses from blowing up token usage.
@@ -103,6 +107,17 @@ def _normalize_message_content(content: Any) -> Any:
     return _normalize_json_value(content)
 
 
+def _tool_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value, ensure_ascii=False, default=str)
+    except Exception:
+        return str(value)
+
+
 def _truncate_tool_result_text(text: str, max_chars: int = _TOOL_RESULT_MAX_CHARS) -> str:
     raw = str(text or "")
     truncated_by_chars = False
@@ -134,7 +149,8 @@ class Engine:
                  stream: bool = False,
                  fallback: LLMFallbackConfig | None = None,
                  session_store: SessionStore | None = None,
-                 cost_tracker: CostTracker | None = None):
+                 cost_tracker: CostTracker | None = None,
+                 no_tool_max_retries: int | None = None):
         self._provider = provider
         self._model = resolve_model(model, provider=provider)
         self._max_tokens = max_tokens or default_max_tokens_for_model(
@@ -160,6 +176,17 @@ class Engine:
         self._active_stream = None  # reference to current HTTP stream
         self._session_store = session_store
         self._cost_tracker = cost_tracker
+        self._no_tool_max_retries = self._normalize_no_tool_max_retries(
+            no_tool_max_retries
+        )
+
+    @staticmethod
+    def _normalize_no_tool_max_retries(value: int | None) -> int:
+        try:
+            retries = _DEFAULT_NO_TOOL_MAX_RETRIES if value is None else int(value)
+        except (TypeError, ValueError):
+            retries = _DEFAULT_NO_TOOL_MAX_RETRIES
+        return max(0, min(_MAX_NO_TOOL_RETRIES, retries))
 
     # -- message accessors (for compact / resume / commands) ----------------
 
@@ -183,6 +210,10 @@ class Engine:
 
     def set_tools(self, tools: list[Tool]) -> None:
         self._tools = {t.name: t for t in tools}
+
+    def set_no_tool_max_retries(self, value: int) -> None:
+        """Set the retry budget for responses that contain no tool call."""
+        self._no_tool_max_retries = self._normalize_no_tool_max_retries(value)
 
     def get_model(self) -> str:
         return self._model
@@ -291,6 +322,7 @@ class Engine:
           ("text", str)                         — streamed text chunk
           ("tool_call", name, input)            — before each tool executes
           ("tool_result", name, input, result)  — after each tool executes
+          ("tool_results_committed",)            — after the full result batch is stored
           ("waiting",)                          — text done, waiting for tool_use
           ("error", str)                        — non-fatal API error shown to user
 
@@ -301,7 +333,15 @@ class Engine:
         self._turn_start_len = len(self._messages)
         
         new_user_content = _normalize_message_content(user_input)
-        if self._messages and self._messages[-1]["role"] == "user":
+        previous_content = self._messages[-1].get("content") if self._messages else None
+        previous_has_tool_result = (
+            isinstance(previous_content, list)
+            and any(
+                isinstance(block, dict) and block.get("type") == "tool_result"
+                for block in previous_content
+            )
+        )
+        if self._messages and self._messages[-1]["role"] == "user" and not previous_has_tool_result:
             prev_content = self._messages[-1]["content"]
             if isinstance(prev_content, list) and isinstance(new_user_content, list):
                 self._messages[-1]["content"] = prev_content + new_user_content
@@ -482,17 +522,27 @@ class Engine:
                 self._persist(self._messages[-1])
 
                 if not tool_uses:
-                    if "finish" in self._tools and no_tool_retries < _MAX_RETRIES:
+                    if (
+                        "finish" in self._tools
+                        and no_tool_retries < self._no_tool_max_retries
+                    ):
                         no_tool_retries += 1
-                        wait = _RETRY_BACKOFF[no_tool_retries - 1]
-                        yield ("error", f"No tools called. Retrying in {wait}s ({no_tool_retries}/{_MAX_RETRIES})...")
+                        wait = _RETRY_BACKOFF[
+                            min(no_tool_retries - 1, len(_RETRY_BACKOFF) - 1)
+                        ]
+                        yield (
+                            "error",
+                            "No tools called. Retrying in "
+                            f"{wait}s ({no_tool_retries}/{self._no_tool_max_retries})...",
+                        )
                         time.sleep(wait)
                         # 移除 LLM 的无效回复，避免污染上下文
                         self._messages.pop()
                         self._messages.append({
                             "role": "user",
                             "content": _normalize_message_content(
-                                "System Error: 你必须且只能输出工具调用 (Tool Call)。如果你已经完成任务，请调用 finish 工具。请勿输出任何纯文本解释。"
+                                "System Error: 任务尚未完成。必须继续调用工具检查、修改或验证工作区；"
+                                "不能输出纯文本。只有完成任务并验证通过后才能调用 finish。"
                             ),
                         })
                         self._persist(self._messages[-1])
@@ -556,7 +606,7 @@ class Engine:
                     if not tool_uses:
                         if "finish" in self._tools:
                             _logger.info("submit: agent loop exiting — no tool_uses, finish tool available but no-tool retries exhausted (%d/%d)",
-                                         no_tool_retries, _MAX_RETRIES)
+                                         no_tool_retries, self._no_tool_max_retries)
                         else:
                             _logger.info("submit: agent loop exiting — no tool_uses, finish tool not registered")
                         break
@@ -565,12 +615,73 @@ class Engine:
                 reasoning_length_empty_recovered = False
                 tool_results = []
                 is_finish = False
+                has_executed_tool = False
                 for tool_use in tool_uses:
                     if self._aborted:
                         raise AbortedError()
                     if _block_name(tool_use) == "finish":
+                        finish_input = _block_input(tool_use)
+                        finish_tool = self._tools.get("finish")
+                        finish_gate = getattr(finish_tool, "validate_finish", None)
+                        gate_result = None
+                        if callable(finish_gate):
+                            if len(tool_uses) != 1:
+                                gate_result = ToolResult(
+                                    content=(
+                                        "A validation-gated finish must be the only "
+                                        "tool call in its response. Complete the other "
+                                        "tool calls, then validate and finish again."
+                                    ),
+                                    is_error=True,
+                                )
+                            else:
+                                try:
+                                    gate_result = finish_gate(
+                                        _tool_text(
+                                            finish_input.get("final_answer", "")
+                                        )
+                                    )
+                                except Exception as exc:
+                                    gate_result = ToolResult(
+                                        content=f"finish validation error: {exc}",
+                                        is_error=True,
+                                    )
+                        gate_rejected = bool(
+                            getattr(gate_result, "is_error", False)
+                        )
+                        if isinstance(gate_result, bool):
+                            gate_rejected = not gate_result
+                        if gate_rejected:
+                            yield (
+                                "tool_call",
+                                "finish",
+                                finish_input,
+                            )
+                            yield (
+                                "tool_result",
+                                "finish",
+                                finish_input,
+                                gate_result,
+                            )
+                            has_executed_tool = True
+                            tool_results.append({
+                                "type": "tool_result",
+                                "tool_use_id": _block_id(tool_use),
+                                "content": _truncate_tool_result_text(
+                                    _tool_text(
+                                        getattr(
+                                            gate_result,
+                                            "content",
+                                            "finish rejected by validation gate",
+                                        )
+                                    )
+                                ),
+                                "is_error": True,
+                            })
+                            continue
+
                         is_finish = True
-                        final_answer = _block_input(tool_use).get("final_answer", "")
+                        final_answer = _tool_text(finish_input.get("final_answer", ""))
                         if final_answer:
                             yield ("text", final_answer + "\n")
                         tool_results.append({
@@ -583,6 +694,7 @@ class Engine:
                     yield ("tool_call", _block_name(tool_use), _block_input(tool_use))
                     result = self._execute_tool(tool_use)
                     yield ("tool_result", _block_name(tool_use), _block_input(tool_use), result)
+                    has_executed_tool = True
                     truncated_content = _truncate_tool_result_text(result.content)
                     tool_results.append({
                         "type": "tool_result",
@@ -595,6 +707,8 @@ class Engine:
                     "content": _normalize_message_content(tool_results),
                 })
                 self._persist(self._messages[-1])
+                if has_executed_tool:
+                    yield ("tool_results_committed",)
                 if is_finish:
                     break
         except AbortedError:

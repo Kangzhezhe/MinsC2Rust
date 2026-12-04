@@ -8,21 +8,43 @@ module text for verification/export.
 """
 
 import copy
+import hashlib
+import json
 import os
+import re
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from typing import Dict, List, Optional, Set, Tuple
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir, os.pardir)))
 
 from utils import (
+    build_rust_ast_inventory,
     dedupe_non_function_content,
     is_rust_snippet_brace_balanced,
     normalize_rust_module_name,
     split_rust_code_structural,
+    split_rust_top_level_items_structural,
 )
 from pipeline.stats import record_ast_split_result
+from pipeline.cargo_manifest_policy import CargoManifestPolicy
 from pipeline.rust_module_renderer import RustModuleSourceRenderer
+from pipeline.rust_module_names import RustModuleNameRegistry
+from pipeline.module_repair import ModuleItemRepairProtocol, ModuleRepairContext
+from pipeline.structured_translation import (
+    StructuredTranslationContext,
+    StructuredTranslationProtocol,
+)
+from pipeline.function_retirement import (
+    build_retired_placeholder,
+    extract_function_signature,
+    is_function_retirable,
+)
+from pipeline.function_identity import (
+    canonical_rust_identifier,
+    rust_identifier_spelling,
+    rust_identifiers_equal,
+)
 
 
 class RustArchiveBuilder:
@@ -36,6 +58,171 @@ class RustArchiveBuilder:
 
     def __init__(self, module_source_renderer=None):
         self.module_source_renderer = module_source_renderer
+        self._staged_module_repair_deletions = {}
+        self._structured_scope_drop_notes = []
+        self._authoritative_module_sources: Dict[str, str] = {}
+        self._authoritative_bucket_fingerprints: Dict[str, str] = {}
+
+    def consume_structured_scope_drop_notes(self) -> List[str]:
+        notes = list(self._structured_scope_drop_notes)
+        self._structured_scope_drop_notes = []
+        return notes
+
+    def _manifest_sections_for_archive(
+        self,
+        archive: Dict[str, Dict[str, str]],
+    ) -> Dict[str, object]:
+        resolver = getattr(self, "_candidate_manifest_sections", None)
+        if callable(resolver):
+            sections = resolver(archive)
+            if sections is not None:
+                return copy.deepcopy(sections)
+        snapshot = getattr(self, "_cargo_manifest_sections_snapshot", None)
+        if callable(snapshot):
+            sections = snapshot()
+            if isinstance(sections, dict):
+                return copy.deepcopy(sections)
+        return {}
+
+    def _forbidden_tokens_error_or_warning(
+        self,
+        code: str,
+        *,
+        enforce: bool,
+        source_name: str,
+        func_name: str,
+        unit_ref: str = "",
+    ) -> str:
+        hits = self._find_forbidden_c_pointer_tokens(code)
+        if not hits:
+            return ""
+        if enforce:
+            return (
+                "LLM 输出违反 safe Rust 约束，包含禁止项: "
+                + ", ".join(hits)
+            )
+        location = f"{source_name}:{func_name}"
+        if unit_ref:
+            location += f" ref={unit_ref}"
+        message = f"[UNSAFE-WARN] {location} tokens={','.join(hits)}"
+        log_warning = getattr(self.logger, "warning", None)
+        if callable(log_warning):
+            log_warning(message)
+        else:
+            self.logger.info(message)
+        return ""
+
+    @staticmethod
+    def _implicit_nested_ast_deletion_error(
+        original_code: str,
+        replacement_code: str,
+    ) -> str:
+        """Reject a replace that silently drops members of the replaced item.
+
+        Replacing a trait, impl, inline module, or foreign block is not an
+        authorization to delete its associated items. Explicit deletions must
+        use a dedicated writable handle so a failed repair cannot erase API
+        surface while preserving the top-level item's identity.
+        """
+        original_inventory = build_rust_ast_inventory(original_code or "")
+        replacement_inventory = build_rust_ast_inventory(replacement_code or "")
+        if original_inventory is None or replacement_inventory is None:
+            return ""
+
+        def nested_identities(inventory):
+            return Counter(
+                (item.item_type, item.scope, item.name)
+                for item in inventory
+                if item.scope
+            )
+
+        removed = list(
+            (
+                nested_identities(original_inventory)
+                - nested_identities(replacement_inventory)
+            ).elements()
+        )
+        if not removed:
+            return ""
+        labels = [
+            f"{item_type} {scope}::{name}"
+            for item_type, scope, name in sorted(removed)
+        ]
+        return (
+            "structured replace would implicitly delete nested Rust AST item(s): "
+            + ", ".join(labels)
+        )
+
+    @staticmethod
+    def _archive_fingerprint(archive: Dict[str, Dict[str, str]]) -> str:
+        payload = json.dumps(archive or {}, ensure_ascii=False, sort_keys=True)
+        return hashlib.sha256(payload.encode("utf-8", errors="ignore")).hexdigest()
+
+    @staticmethod
+    def _bucket_fingerprint(bucket: Dict[str, str]) -> str:
+        payload = json.dumps(bucket or {}, ensure_ascii=False, sort_keys=True)
+        return hashlib.sha256(payload.encode("utf-8", errors="ignore")).hexdigest()
+
+    def record_authoritative_module_sources(
+        self,
+        module_sources: Dict[str, str],
+        archive: Dict[str, Dict[str, str]],
+    ) -> None:
+        """Bind exact verified files to their current scheduling buckets.
+
+        Buckets remain a compatibility index. As soon as a bucket changes its
+        fingerprint the exact source is no longer reused, so normal LLM edits
+        still render from the changed index until the next verified commit.
+        """
+        for source_name, module_text in (module_sources or {}).items():
+            if not isinstance(module_text, str):
+                continue
+            self._authoritative_module_sources[source_name] = module_text
+            self._authoritative_bucket_fingerprints[source_name] = self._bucket_fingerprint(
+                archive.get(source_name, {})
+            )
+
+    def authoritative_module_source(
+        self,
+        source_name: str,
+        bucket: Dict[str, str],
+    ) -> Optional[str]:
+        expected = self._authoritative_bucket_fingerprints.get(source_name)
+        if expected is None or expected != self._bucket_fingerprint(bucket):
+            return None
+        return self._authoritative_module_sources.get(source_name)
+
+    def candidate_module_repair_deletions(
+        self,
+        archive: Dict[str, Dict[str, str]],
+    ) -> Dict[str, List[dict]]:
+        records = self._staged_module_repair_deletions.get(
+            self._archive_fingerprint(archive),
+            {},
+        )
+        return copy.deepcopy(records)
+
+    def _stage_module_repair_deletions(
+        self,
+        archive: Dict[str, Dict[str, str]],
+        records: Dict[str, List[dict]],
+    ) -> None:
+        if not records:
+            return
+        if len(self._staged_module_repair_deletions) > 2048:
+            self._staged_module_repair_deletions.clear()
+        self._staged_module_repair_deletions[
+            self._archive_fingerprint(archive)
+        ] = copy.deepcopy(records)
+
+    def discard_module_repair_deletions(
+        self,
+        archive: Dict[str, Dict[str, str]],
+    ) -> None:
+        self._staged_module_repair_deletions.pop(
+            self._archive_fingerprint(archive),
+            None,
+        )
 
     def _renderer(self):
         renderer = getattr(self, "module_source_renderer", None)
@@ -64,11 +251,84 @@ class RustArchiveBuilder:
 
     @staticmethod
     def _extract_function_name_from_decl_line(line: str) -> str:
-        ids = RustArchiveBuilder._iter_identifiers(line or "")
-        for idx, token in enumerate(ids[:-1]):
-            if token == "fn":
-                return ids[idx + 1]
+        match = re.search(
+            r"\bfn\s+((?:r#)?[A-Za-z_][A-Za-z0-9_]*)\b",
+            line or "",
+        )
+        return match.group(1) if match else ""
+
+    @staticmethod
+    def _extract_rust_function_name_from_code(code: str) -> str:
+        for raw_line in (code or "").splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#") or stripped.startswith("//"):
+                continue
+            if RustArchiveBuilder._line_starts_with_fn_decl(stripped):
+                return RustArchiveBuilder._extract_function_name_from_decl_line(stripped)
         return ""
+
+    @staticmethod
+    def _find_archive_alias_keys_by_rust_function_name(
+        bucket: Dict[str, str],
+        rust_fn_name: str,
+        exclude_keys: Optional[Set[str]] = None,
+    ) -> List[str]:
+        if not rust_fn_name:
+            return []
+        exclude_keys = exclude_keys or set()
+        alias_keys: List[str] = []
+        for archive_key, code in (bucket or {}).items():
+            if archive_key == "extra" or archive_key in exclude_keys:
+                continue
+            if not (code or "").strip():
+                continue
+            emitted_name = RustArchiveBuilder._extract_rust_function_name_from_code(code)
+            if rust_identifiers_equal(archive_key, rust_fn_name) or rust_identifiers_equal(
+                emitted_name,
+                rust_fn_name,
+            ):
+                alias_keys.append(archive_key)
+        return alias_keys
+
+    @staticmethod
+    def _has_cfg_outer_attr(code: str) -> bool:
+        for raw_line in (code or "").splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("//"):
+                continue
+            if stripped.startswith("#[") and not stripped.startswith("#!["):
+                if stripped.startswith("#[cfg") or stripped.startswith("#![cfg"):
+                    return True
+                continue
+            break
+        return False
+
+    @staticmethod
+    def _should_replace_same_rust_fn_alias(existing_code: str, incoming_code: str) -> bool:
+        existing_cfg = RustArchiveBuilder._top_level_cfg_key(existing_code)
+        incoming_cfg = RustArchiveBuilder._top_level_cfg_key(incoming_code)
+        if existing_cfg and incoming_cfg and existing_cfg != incoming_cfg:
+            return False
+        return True
+
+    @staticmethod
+    def _top_level_cfg_key(code: str) -> str:
+        items = split_rust_top_level_items_structural(code or "", tmp_dir=None)
+        if items:
+            return items[0].cfg_key
+
+        cfg_attrs = []
+        for raw_line in (code or "").splitlines():
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            if stripped.startswith("#[cfg") and not stripped.startswith("#[cfg_attr"):
+                cfg_attrs.append(RustArchiveBuilder._collapse_whitespace(stripped))
+                continue
+            if stripped.startswith("#[") or stripped.startswith("//"):
+                continue
+            break
+        return "|".join(sorted(cfg_attrs))
 
     @staticmethod
     def _contains_identifier(text: str, ident: str) -> bool:
@@ -267,6 +527,113 @@ class RustArchiveBuilder:
         return module_name, imports
 
     @staticmethod
+    def _collect_local_decl_symbols_from_extra(content: str) -> Set[str]:
+        symbols: Set[str] = set()
+        for block in RustArchiveBuilder._split_extra_blocks(content or ""):
+            flattened = RustArchiveBuilder._collapse_whitespace(block)
+            if RustArchiveBuilder._parse_use_line(flattened)[0]:
+                continue
+            for raw_line in block.splitlines():
+                stripped = raw_line.strip()
+                if not stripped or stripped.startswith("#") or stripped.startswith("//"):
+                    continue
+                if stripped.startswith("use ") or stripped.startswith("pub use "):
+                    break
+                if RustArchiveBuilder._line_starts_with_fn_decl(stripped):
+                    name = RustArchiveBuilder._extract_function_name_from_decl_line(stripped)
+                    if name:
+                        symbols.add(name)
+                kind, symbol = RustArchiveBuilder._extract_decl_name(stripped)
+                if kind in {"type", "struct", "enum", "trait", "const", "static", "union"} and symbol:
+                    symbols.add(symbol)
+        return symbols
+
+    @staticmethod
+    def _filter_use_block_shadowed_by_local_decls(
+        block: str,
+        local_symbols: Set[str],
+    ) -> Tuple[str, List[str]]:
+        if not local_symbols:
+            return block, []
+
+        flattened = RustArchiveBuilder._collapse_whitespace(block)
+        stripped = flattened.strip()
+        if not stripped.endswith(";"):
+            return block, []
+
+        payload = stripped[:-1].strip()
+        is_pub = False
+        if payload.startswith("pub "):
+            is_pub = True
+            payload = payload[4:].lstrip()
+        if not payload.startswith("use "):
+            return block, []
+
+        clause = payload[4:].strip()
+        if not clause:
+            return block, []
+
+        prefix = "pub use" if is_pub else "use"
+        group_marker = "::{"
+        if clause.endswith("}") and group_marker in clause:
+            base_path, grouped = clause.rsplit(group_marker, 1)
+            grouped = grouped[:-1]
+            kept_tokens: List[str] = []
+            removed: List[str] = []
+            for token in RustArchiveBuilder._split_top_level_items(grouped):
+                import_name = RustArchiveBuilder._extract_use_import_name(token, base_path=base_path)
+                if import_name and import_name in local_symbols:
+                    removed.append(import_name)
+                    continue
+                kept_tokens.append(token.strip())
+            if not removed:
+                return block, []
+            if not kept_tokens:
+                return "", removed
+            return f"{prefix} {base_path.strip()}::{{{', '.join(kept_tokens)}}};", removed
+
+        if "::" in clause:
+            base_path, token = clause.rsplit("::", 1)
+            import_name = RustArchiveBuilder._extract_use_import_name(token, base_path=base_path)
+            if import_name and import_name in local_symbols:
+                return "", [import_name]
+
+        return block, []
+
+    @staticmethod
+    def _filter_use_imports_shadowed_by_local_decls(content: str) -> Tuple[str, List[str]]:
+        text = (content or "").strip()
+        if not text:
+            return "", []
+
+        local_symbols = RustArchiveBuilder._collect_local_decl_symbols_from_extra(text)
+        if not local_symbols:
+            return text, []
+
+        kept_blocks: List[str] = []
+        removed: List[str] = []
+        for block in RustArchiveBuilder._split_extra_blocks(text):
+            filtered_block, block_removed = RustArchiveBuilder._filter_use_block_shadowed_by_local_decls(
+                block,
+                local_symbols,
+            )
+            removed.extend(block_removed)
+            if filtered_block.strip():
+                kept_blocks.append(filtered_block.strip())
+
+        return "\n\n".join(kept_blocks).strip(), sorted(set(removed))
+
+    @staticmethod
+    def _collect_imported_symbols_from_non_function_content(content: str) -> Set[str]:
+        imported: Set[str] = set()
+        for raw_line in (content or "").splitlines():
+            _, names = RustArchiveBuilder._parse_use_crate_line(raw_line.strip())
+            for name in names:
+                if name.isidentifier():
+                    imported.add(name)
+        return imported
+
+    @staticmethod
     def _extract_decl_name(line: str) -> Tuple[str, str]:
         text = RustArchiveBuilder._strip_visibility_prefix(line)
         if not text:
@@ -402,7 +769,9 @@ class RustArchiveBuilder:
         include_files: List[str],
         base_archive: Dict[str, Dict[str, str]],
         allowed_function_names: Optional[Set[str]] = None,
-        enforce_forbidden_tokens: bool = True,
+        enforce_forbidden_tokens: bool = False,
+        module_repair_context: Optional[ModuleRepairContext] = None,
+        structured_context: Optional[StructuredTranslationContext] = None,
     ) -> Tuple[Optional[Dict[str, Dict[str, str]]], str]:
         """Merge one LLM response into a copied archive bucket.
 
@@ -411,24 +780,94 @@ class RustArchiveBuilder:
         fragments are rejected before they can corrupt the checkpoint-compatible
         `results.json` structure.
         """
-        response_code, _, _ = self._extract_editable_function_directives(response_code)
-        if enforce_forbidden_tokens:
-            forbidden_hits = self._find_forbidden_c_pointer_tokens(response_code)
-            if forbidden_hits:
-                return (
-                    None,
-                    "LLM 输出包含被禁止类型（任何命名空间的 c_void 或 void* 均禁止）: "
-                    + ", ".join(forbidden_hits),
-                )
-
-        split = split_rust_code_structural(response_code, tmp_dir=None)
-        record_ast_split_result(split.ast_ok, split.fallback_used)
-        if split.fallback_used:
-            self.logger.info(
-                f"[AST-SPLIT-FALLBACK] {source_name}:{func_name} {split.diagnostic}"
+        repair_deletions = self.candidate_module_repair_deletions(base_archive)
+        changed_sources: Set[str] = set()
+        if structured_context is not None:
+            parsed_response = StructuredTranslationProtocol().parse_response(
+                response_code,
+                structured_context,
             )
-        non_function_content = split.non_function_content
-        function_content_dict = split.function_content_dict
+            if parsed_response.error:
+                return None, parsed_response.error
+            if parsed_response.is_structured:
+                if any(
+                    change.action == "expand"
+                    for change in parsed_response.changes
+                ):
+                    return None, (
+                        "scope expansion response must be handled before "
+                        "archive application"
+                    )
+                return self._apply_structured_response_to_archive(
+                    parsed_response=parsed_response,
+                    context=structured_context,
+                    func_name=func_name,
+                    source_name=source_name,
+                    include_files=include_files,
+                    base_archive=base_archive,
+                    repair_deletions=repair_deletions,
+                    enforce_forbidden_tokens=enforce_forbidden_tokens,
+                )
+        explicit_module_patch = False
+        if module_repair_context is not None:
+            pre_application_archive = base_archive
+            application = ModuleItemRepairProtocol().apply_directives(
+                response=response_code,
+                archive=base_archive,
+                context=module_repair_context,
+            )
+            if application.error:
+                return None, application.error
+            response_code = application.cleaned_response
+            base_archive = application.archive
+            explicit_module_patch = application.changed
+            if application.changed:
+                changed_sources.update(
+                    owner
+                    for owner in set(pre_application_archive) | set(base_archive)
+                    if pre_application_archive.get(owner) != base_archive.get(owner)
+                )
+                self.logger.info(
+                    f"[MODULE-AST-OPS] {source_name}:{func_name} "
+                    + ",".join(application.operations)
+                )
+                added_authorizations = ModuleItemRepairProtocol.deletion_authorizations(
+                    module_repair_context,
+                    application.deleted_handles,
+                )
+                for repair_source, records in added_authorizations.items():
+                    existing = repair_deletions.setdefault(repair_source, [])
+                    for record in records:
+                        if record not in existing:
+                            existing.append(record)
+
+        response_code, _, _ = self._extract_editable_function_directives(response_code)
+        policy_error = self._forbidden_tokens_error_or_warning(
+            response_code,
+            enforce=enforce_forbidden_tokens,
+            source_name=source_name,
+            func_name=func_name,
+        )
+        if policy_error:
+            return None, policy_error
+
+        if response_code.strip():
+            split = split_rust_code_structural(response_code, tmp_dir=None)
+            record_ast_split_result(split.ast_ok, split.fallback_used)
+            if split.fallback_used:
+                self.logger.info(
+                    f"[AST-SPLIT-FALLBACK] {source_name}:{func_name} {split.diagnostic}"
+                )
+            non_function_content = split.non_function_content
+            function_content_dict = {
+                canonical_rust_identifier(name): code
+                for name, code in split.function_content_dict.items()
+            }
+            split_ast_ok = split.ast_ok
+        else:
+            non_function_content = ""
+            function_content_dict = {}
+            split_ast_ok = True
 
         dropped_fn_names = []
         sanitized_functions = {}
@@ -474,7 +913,10 @@ class RustArchiveBuilder:
 
         source_bucket = base_archive.get(source_name, {})
         has_existing_target = func_name in source_bucket and bool(source_bucket.get(func_name, "").strip())
-        has_meaningful_patch = self._is_meaningful_patch_content(non_function_content)
+        has_meaningful_patch = (
+            self._is_meaningful_patch_content(non_function_content)
+            or explicit_module_patch
+        )
 
         if not function_content_dict:
             if has_existing_target and has_meaningful_patch:
@@ -501,7 +943,7 @@ class RustArchiveBuilder:
 
         if non_function_content.strip():
             if self._is_test_source(source_name):
-                if split.ast_ok:
+                if split_ast_ok:
                     sanitized_extra = non_function_content.strip()
                 else:
                     sanitized_extra = self._sanitize_non_function_content(non_function_content)
@@ -517,12 +959,14 @@ class RustArchiveBuilder:
                 old_extra = candidate_results[source_name].get("extra", "")
                 merged_extra = self._merge_extra(old_extra, sanitized_extra)
                 candidate_results[source_name]["extra"] = merged_extra
+                if merged_extra != old_extra:
+                    changed_sources.add(source_name)
             else:
                 self.logger.info(
                     f"[EXTRA-DROP] {source_name}:{func_name} dropped unsupported or malformed non-function content"
                 )
 
-        allow_cross_module_writeback = bool(self.params.get("allow_cross_module_writeback", 0))
+        allow_cross_module_writeback = bool(self.params.get("allow_cross_module_writeback", 1))
         local_response_helpers = self._collect_response_local_helpers_for_roots(
             {func_name} | (set(allowed_function_names or set()) & set(function_content_dict.keys())),
             function_content_dict,
@@ -533,6 +977,12 @@ class RustArchiveBuilder:
                 name,
                 respect_scope=False,
             )
+            if not owner:
+                owner = self._resolve_archive_owner_by_rust_function_name(
+                    name,
+                    base_archive,
+                    include_files=include_files,
+                )
             explicitly_allowed_cross_module = bool(allowed_function_names is not None and name in allowed_function_names)
             if not owner:
                 if name == func_name:
@@ -582,9 +1032,30 @@ class RustArchiveBuilder:
                 normalized_code = self._ensure_public_function(normalized_code)
 
             existing_owner_fn = str(base_archive.get(owner, {}).get(name, "") or "")
+            new_rust_fn_name = self._extract_rust_function_name_from_code(normalized_code)
+            alias_keys = self._find_archive_alias_keys_by_rust_function_name(
+                candidate_results.get(owner, {}),
+                new_rust_fn_name,
+                exclude_keys={name},
+            )
+            alias_keys = [
+                alias_key
+                for alias_key in alias_keys
+                if self._should_replace_same_rust_fn_alias(
+                    candidate_results.get(owner, {}).get(alias_key, ""),
+                    normalized_code,
+                )
+            ]
+            existing_alias_fns = [
+                str(base_archive.get(owner, {}).get(alias_key, "") or "")
+                for alias_key in alias_keys
+            ]
             if (
-                existing_owner_fn.strip()
-                and not self._is_cycle_placeholder_function(existing_owner_fn)
+                any(
+                    existing_fn.strip()
+                    and not self._is_cycle_placeholder_function(existing_fn)
+                    for existing_fn in [existing_owner_fn] + existing_alias_fns
+                )
                 and self._is_cycle_placeholder_function(normalized_code)
             ):
                 self.logger.info(
@@ -592,12 +1063,553 @@ class RustArchiveBuilder:
                 )
                 continue
 
+            if alias_keys:
+                for alias_key in alias_keys:
+                    candidate_results[owner].pop(alias_key, None)
+                self.logger.info(
+                    f"[RUST-FN-ALIAS-REPLACE] {source_name}:{func_name} owner={owner} rust_fn={new_rust_fn_name} old_keys={','.join(alias_keys[:8])} new_key={name}"
+                )
+
             candidate_results[owner][name] = normalized_code
+            changed_sources.add(owner)
 
         # Keep extra/import topology in sync so results-style archives are directly reusable.
-        self.sync_archive_imports(candidate_results, include_files=include_files)
+        self.sync_archive_imports(
+            candidate_results,
+            include_files=include_files,
+            sources_to_sync=sorted(changed_sources),
+        )
+
+        self._stage_module_repair_deletions(candidate_results, repair_deletions)
 
         return candidate_results, ""
+
+    def _apply_structured_response_to_archive(
+        self,
+        *,
+        parsed_response,
+        context: StructuredTranslationContext,
+        func_name: str,
+        source_name: str,
+        include_files: List[str],
+        base_archive: Dict[str, Dict[str, str]],
+        repair_deletions: Dict[str, List[dict]],
+        enforce_forbidden_tokens: bool,
+    ) -> Tuple[Optional[Dict[str, Dict[str, str]]], str]:
+        self._structured_scope_drop_notes = []
+        if parsed_response.handoff:
+            return None, "handoff_to_swe: " + parsed_response.handoff
+
+        candidate = copy.deepcopy(base_archive)
+        known_sources = set(context.known_sources)
+        for owner in context.writable_sources:
+            if owner in known_sources and owner != "Cargo.toml":
+                candidate.setdefault(owner, {})
+        units = context.unit_map()
+        changed_function_names = set()
+        changed_sources: Set[str] = set()
+        explicitly_deleted_refs = []
+        candidate_manifest_sections = None
+
+        def parse_items(code: str):
+            parsed_items = split_rust_top_level_items_structural(code, tmp_dir=None)
+            if parsed_items is None or not parsed_items:
+                return None
+            return parsed_items
+
+        def rewrite_existing_item(owner: str, unit, replacement: Optional[str]) -> str:
+            bucket = candidate.get(owner)
+            if not isinstance(bucket, dict):
+                return f"structured unit owner missing from archive: {owner}"
+            extra = str(bucket.get("extra", "") or "")
+            current_items = split_rust_top_level_items_structural(extra, tmp_dir=None)
+            original_items = split_rust_top_level_items_structural(unit.code, tmp_dir=None)
+            if current_items is None or original_items is None or len(original_items) != 1:
+                return f"cannot resolve structured unit {unit.unit_id}"
+            original = original_items[0]
+            matches = [
+                item
+                for item in current_items
+                if item.item_type == original.item_type
+                and item.name == original.name
+                and item.cfg_key == original.cfg_key
+                and item.canonical == original.canonical
+            ]
+            if len(matches) != 1:
+                return f"stale or ambiguous structured unit ref: {unit.unit_id}"
+            selected = matches[0]
+            lines = extra.splitlines(keepends=True)
+            rewritten = []
+            for line_index, line in enumerate(lines):
+                if line_index == selected.start_line - 1 and replacement is not None:
+                    rewritten.append(replacement.strip() + "\n")
+                if selected.start_line - 1 <= line_index < selected.end_line:
+                    continue
+                rewritten.append(line)
+            bucket["extra"] = "".join(rewritten).strip()
+            return ""
+
+        for change in parsed_response.changes:
+            unit = units.get(change.ref) if change.ref else None
+            expected_kind = str(unit.kind if unit is not None else change.kind or "")
+            expected_name = str(unit.name if unit is not None else change.name or "")
+            owner = change.owner
+            is_function_unit = expected_kind.lower() in {"function", "function_add"}
+            is_function_add_unit = expected_kind.lower() == "function_add"
+
+            if expected_kind.lower() == "cargo_dependencies":
+                if change.action != "add" or unit is None:
+                    return None, (
+                        "Cargo dependency changes require the provided P* ref "
+                        "with action=add"
+                    )
+                current_sections = (
+                    candidate_manifest_sections
+                    if candidate_manifest_sections is not None
+                    else self._manifest_sections_for_archive(base_archive)
+                )
+                manifest_edit = CargoManifestPolicy.merge_dependency_patch(
+                    current_sections,
+                    change.code,
+                )
+                if not manifest_edit.ok:
+                    return None, manifest_edit.message
+                candidate_manifest_sections = manifest_edit.sections
+                self.logger.info(
+                    f"[CARGO-MANIFEST-PATCH] {source_name}:{func_name} "
+                    f"ref={change.ref} dependencies="
+                    + ",".join(
+                        sorted(
+                            manifest_edit.sections.get("dependencies", {}).keys()
+                        )
+                    )
+                )
+                continue
+
+            if change.action == "delete":
+                if unit is None or is_function_unit:
+                    return None, "structured delete requires a non-function unit ref"
+                error = rewrite_existing_item(owner, unit, None)
+                if error:
+                    return None, error
+                explicitly_deleted_refs.append(change.ref)
+                changed_sources.add(owner)
+                continue
+
+            if change.action == "retire":
+                if unit is None or expected_kind.lower() != "function":
+                    return None, "structured retire requires a function unit ref"
+                if not is_function_retirable(expected_name):
+                    return None, f"entrypoint function {expected_name} cannot be retired"
+                candidate.setdefault(owner, {})
+                storage_key = str(getattr(unit, "storage_key", "") or expected_name)
+                existing_code = str(candidate[owner].get(storage_key, "") or unit.code or "")
+                placeholder, retirement_error = build_retired_placeholder(
+                    name=expected_name,
+                    reason=change.reason,
+                    caller_action=change.caller_action,
+                    existing_code=existing_code,
+                    signature=change.signature,
+                    is_test=(
+                        bool(re.search(r"(?m)^\s*#\s*\[\s*test\s*\]", existing_code))
+                        or (
+                            not existing_code.strip()
+                            and self._is_test_source(owner)
+                            and expected_name.startswith("test_")
+                        )
+                    ),
+                )
+                if retirement_error:
+                    return None, retirement_error
+                parsed_placeholder = parse_items(placeholder)
+                if parsed_placeholder is None or len(parsed_placeholder) != 1:
+                    return None, "system-generated retirement placeholder is not valid Rust AST"
+                placeholder_item = parsed_placeholder[0]
+                if (
+                    placeholder_item.item_type != "Function"
+                    or placeholder_item.name != expected_name
+                ):
+                    return None, "system-generated retirement placeholder changed function identity"
+                policy_error = self._forbidden_tokens_error_or_warning(
+                    extract_function_signature(placeholder),
+                    enforce=enforce_forbidden_tokens,
+                    source_name=owner,
+                    func_name=expected_name,
+                    unit_ref=change.ref,
+                )
+                if policy_error:
+                    return None, policy_error
+                normalized = placeholder
+                if not self._is_test_source(owner):
+                    normalized = self._ensure_public_function(normalized)
+                candidate[owner][storage_key] = normalized
+                if storage_key != expected_name and expected_name in candidate[owner]:
+                    candidate[owner].pop(expected_name, None)
+                changed_function_names.add(storage_key)
+                changed_sources.add(owner)
+                self.logger.info(
+                    f"[FUNCTION-RETIRE-PENDING] {owner}:{storage_key} ref={change.ref}"
+                )
+                continue
+
+            parsed_items = parse_items(change.code)
+            if parsed_items is None:
+                ref_label = change.ref or f"owner={owner} action={change.action}"
+                return None, (
+                    f"structured unit {ref_label} is not valid Rust AST; return only complete "
+                    "Rust items and use a separate owner=<existing module> action=add unit for module-level imports"
+                )
+            parsed_item = parsed_items[0]
+            foreign_items = [
+                item.item_type
+                for item in parsed_items
+                if item.item_type in {"ForeignMod", "ForeignFunction"}
+            ]
+            if foreign_items:
+                return None, (
+                    f"structured module unit {change.ref or '(missing ref)'} cannot contain "
+                    "foreign function declarations: "
+                    + ", ".join(foreign_items)
+                    + "; translate each scheduled function through its F* unit"
+                )
+
+            if is_function_unit:
+                if is_function_add_unit:
+                    # A function_add slot deliberately has a placeholder
+                    # name. The actual top-level helper name comes from the
+                    # one complete function returned by the model.
+                    matching_functions = [
+                        item for item in parsed_items if item.item_type == "Function"
+                    ]
+                else:
+                    matching_functions = [
+                        item
+                        for item in parsed_items
+                        if item.item_type == "Function"
+                        and rust_identifiers_equal(item.name, expected_name)
+                    ]
+                    if not matching_functions:
+                        expected_identity = canonical_rust_identifier(
+                            expected_name
+                        ).replace("_", "").lower()
+                        matching_functions = [
+                            item
+                            for item in parsed_items
+                            if item.item_type == "Function"
+                            and canonical_rust_identifier(item.name)
+                            .replace("_", "")
+                            .lower()
+                            == expected_identity
+                        ]
+                if len(matching_functions) != 1:
+                    emitted_names = [
+                        item.name or "(anonymous)"
+                        for item in parsed_items
+                        if item.item_type == "Function"
+                    ]
+                    actual = ", ".join(emitted_names) or "(missing)"
+                    expected_label = (
+                        "new top-level helper function"
+                        if is_function_add_unit
+                        else expected_name
+                    )
+                    return None, (
+                        f"structured function name mismatch for {change.ref}: "
+                        f"expected exactly one {expected_label}, got {actual}"
+                    )
+                selected_function = matching_functions[0]
+                selected_code = selected_function.code.strip()
+                if is_function_add_unit:
+                    conflicting_keys = self._find_archive_alias_keys_by_rust_function_name(
+                        candidate.get(owner, {}),
+                        selected_function.name,
+                    )
+                    if conflicting_keys:
+                        return None, (
+                            f"function_add {change.ref} cannot overwrite existing function "
+                            f"{owner}::{selected_function.name}; use that function's normal "
+                            "F* replace unit instead"
+                        )
+                target_rust_name = rust_identifier_spelling(expected_name)
+                if (
+                    not is_function_add_unit
+                    and selected_function.name != target_rust_name
+                ):
+                    selected_code = re.sub(
+                        rf"(\bfn\s+){re.escape(selected_function.name)}\b",
+                        rf"\g<1>{target_rust_name}",
+                        selected_code,
+                        count=1,
+                    )
+                    self.logger.info(
+                        f"[STRUCTURED-NAME-NORMALIZE] {source_name}:{func_name} "
+                        f"ref={change.ref} from={selected_function.name} to={target_rust_name}"
+                    )
+                dropped_count = len(parsed_items) - 1
+                if dropped_count:
+                    dropped_labels = [
+                        f"{item.item_type}:{item.name or '(anonymous)'}"
+                        for item in parsed_items
+                        if item is not selected_function
+                    ]
+                    return None, (
+                        f"structured function unit {change.ref} must contain exactly one "
+                        f"complete Function:{expected_name}, but also contains "
+                        + ", ".join(dropped_labels)
+                        + ". Move imports/types/statics to an A*/M* unit and move private "
+                        "helper logic inside the function body; no part of this unit was applied."
+                    )
+                policy_error = self._forbidden_tokens_error_or_warning(
+                    selected_code,
+                    enforce=enforce_forbidden_tokens,
+                    source_name=owner,
+                    func_name=expected_name,
+                    unit_ref=change.ref,
+                )
+                if policy_error:
+                    return None, policy_error
+                candidate.setdefault(owner, {})
+                normalized = selected_code + "\n"
+                if not self._is_test_source(owner):
+                    normalized = self._ensure_public_function(normalized)
+                storage_key = str(
+                    getattr(unit, "storage_key", "")
+                    or (selected_function.name if is_function_add_unit else expected_name)
+                )
+                candidate[owner][storage_key] = normalized
+                if (
+                    not is_function_add_unit
+                    and storage_key != expected_name
+                    and expected_name in candidate[owner]
+                ):
+                    candidate[owner].pop(expected_name, None)
+                changed_function_names.add(storage_key)
+                changed_sources.add(owner)
+                continue
+
+            if change.action == "add" and expected_kind.lower() == "module_items":
+                function_items = [
+                    item for item in parsed_items if item.item_type == "Function"
+                ]
+                non_function_items = [
+                    item for item in parsed_items if item.item_type != "Function"
+                ]
+                selected_code = "\n\n".join(
+                    item.code.strip() for item in parsed_items
+                )
+                policy_error = self._forbidden_tokens_error_or_warning(
+                    selected_code,
+                    enforce=enforce_forbidden_tokens,
+                    source_name=owner,
+                    func_name=func_name,
+                    unit_ref=change.ref,
+                )
+                if policy_error:
+                    return None, policy_error
+                if owner not in candidate:
+                    return None, (
+                        "creating new Rust modules is disabled for structured add: "
+                        + owner
+                    )
+
+                new_function_names = set()
+                for function_item in function_items:
+                    function_name = str(function_item.name or "").strip()
+                    if not function_name:
+                        return None, (
+                            f"structured module unit {change.ref or '(missing ref)'} "
+                            "contains an unnamed top-level function"
+                        )
+                    if function_name in new_function_names:
+                        return None, (
+                            f"structured module unit {change.ref or '(missing ref)'} "
+                            f"defines helper function {function_name} more than once"
+                        )
+                    new_function_names.add(function_name)
+                    conflicting_keys = self._find_archive_alias_keys_by_rust_function_name(
+                        candidate.get(owner, {}),
+                        function_name,
+                    )
+                    if conflicting_keys:
+                        return None, (
+                            f"module_items add {change.ref} cannot overwrite existing function "
+                            f"{owner}::{function_name}; use that function's normal F* "
+                            "replace unit instead"
+                        )
+
+                for function_item in function_items:
+                    function_name = str(function_item.name or "").strip()
+                    normalized = function_item.code.strip() + "\n"
+                    if not self._is_test_source(owner):
+                        normalized = self._ensure_public_function(normalized)
+                    candidate[owner][function_name] = normalized
+                    changed_function_names.add(function_name)
+
+                if non_function_items:
+                    selected_non_function_code = "\n\n".join(
+                        item.code.strip() for item in non_function_items
+                    )
+                    old_extra = str(candidate[owner].get("extra", "") or "")
+                    candidate[owner]["extra"] = self._merge_extra(
+                        old_extra,
+                        selected_non_function_code,
+                    )
+                if function_items or non_function_items:
+                    changed_sources.add(owner)
+                continue
+
+            non_function_items = [
+                item for item in parsed_items if item.item_type != "Function"
+            ]
+            dropped_functions = len(parsed_items) - len(non_function_items)
+            if dropped_functions:
+                dropped_names = [
+                    item.name or "(anonymous)"
+                    for item in parsed_items
+                    if item.item_type == "Function"
+                ]
+                return None, (
+                    f"structured non-function replace unit {change.ref or '(missing ref)'} contains "
+                    "top-level function(s): "
+                    + ", ".join(dropped_names)
+                    + ". Existing non-function M* refs cannot replace functions; use the "
+                    "function's existing F* ref instead. No part of this unit was applied."
+                )
+            if not non_function_items:
+                if change.action == "add" and expected_kind == "module_items":
+                    continue
+                return None, f"structured unit kind mismatch for {change.ref}"
+            selected_code = "\n\n".join(
+                item.code.strip() for item in non_function_items
+            )
+            parsed_items = non_function_items
+            parsed_item = parsed_items[0]
+            policy_error = self._forbidden_tokens_error_or_warning(
+                selected_code,
+                enforce=enforce_forbidden_tokens,
+                source_name=owner,
+                func_name=func_name,
+                unit_ref=change.ref,
+            )
+            if policy_error:
+                return None, policy_error
+            if change.action == "replace":
+                if len(parsed_items) != 1:
+                    return None, "structured replace must contain exactly one complete Rust AST item"
+                if unit is None:
+                    return None, "structured replace requires ref"
+                if parsed_item.item_type.lower() != expected_kind.lower():
+                    return None, f"structured item kind mismatch for {change.ref}"
+                if parsed_item.item_type != "Use" and parsed_item.name != expected_name:
+                    return None, f"structured item name mismatch for {change.ref}"
+                nested_deletion_error = self._implicit_nested_ast_deletion_error(
+                    unit.code,
+                    selected_code,
+                )
+                if nested_deletion_error:
+                    return None, nested_deletion_error
+                error = rewrite_existing_item(owner, unit, selected_code)
+                if error:
+                    return None, error
+                changed_sources.add(owner)
+            else:
+                if owner not in candidate:
+                    return None, (
+                        "creating new Rust modules is disabled for structured add: "
+                        + owner
+                    )
+                old_extra = str(candidate[owner].get("extra", "") or "")
+                candidate[owner]["extra"] = self._merge_extra(old_extra, selected_code)
+                if candidate[owner]["extra"] != old_extra:
+                    changed_sources.add(owner)
+
+        target = units.get(context.target_unit_id) if context.target_unit_id else None
+        if target is not None and target.kind.lower() == "function":
+            target_key = str(getattr(target, "storage_key", "") or target.name)
+            target_code = str(candidate.get(target.owner, {}).get(target_key, "") or "")
+            if not target_code.strip():
+                return None, f"structured response did not provide target function {target.name}"
+
+        repair_context = context.module_repair_context
+        if repair_context is not None and explicitly_deleted_refs:
+            handle_set = {item.handle for item in repair_context.items}
+            repair_handles = [
+                ref for ref in explicitly_deleted_refs if ref in handle_set
+            ]
+            added_authorizations = ModuleItemRepairProtocol.deletion_authorizations(
+                repair_context,
+                repair_handles,
+            )
+            for repair_source, records in added_authorizations.items():
+                existing = repair_deletions.setdefault(repair_source, [])
+                for record in records:
+                    if record not in existing:
+                        existing.append(record)
+
+        self.sync_archive_imports(
+            candidate,
+            include_files=include_files,
+            sources_to_sync=sorted(changed_sources),
+        )
+        self._stage_module_repair_deletions(candidate, repair_deletions)
+        if candidate_manifest_sections is not None:
+            stager = getattr(self, "_stage_candidate_manifest_sections", None)
+            if not callable(stager):
+                return None, "Cargo manifest staging is unavailable"
+            stager(candidate, candidate_manifest_sections)
+        self.logger.info(
+            f"[STRUCTURED-CHANGES] {source_name}:{func_name} "
+            f"changes={len(parsed_response.changes)} functions={len(changed_function_names)}"
+        )
+        return candidate, ""
+
+    def _resolve_archive_owner_by_rust_function_name(
+        self,
+        rust_fn_name: str,
+        archive: Dict[str, Dict[str, str]],
+        include_files: Optional[List[str]] = None,
+    ) -> str:
+        """Resolve an owner by the emitted Rust `fn` name already stored in archive.
+
+        `DataManager` indexes original C function names. Once an LLM has renamed
+        `colourAdd` to `colour_add`, later repair responses may mention only the
+        Rust function name. Treating that as ownerless makes the merge logic
+        incorrectly accept cross-module helpers into the current module.
+        """
+        if not rust_fn_name or not isinstance(archive, dict):
+            return ""
+
+        include_set = set(include_files or [])
+        scoped_matches: List[Tuple[str, str]] = []
+        all_matches: List[Tuple[str, str]] = []
+        for owner, bucket in archive.items():
+            if not isinstance(bucket, dict):
+                continue
+            for archive_key, code in bucket.items():
+                if archive_key == "extra" or not (code or "").strip():
+                    continue
+                emitted_name = self._extract_rust_function_name_from_code(code)
+                if not rust_identifiers_equal(
+                    archive_key,
+                    rust_fn_name,
+                ) and not rust_identifiers_equal(emitted_name, rust_fn_name):
+                    continue
+                match = (owner, archive_key)
+                all_matches.append(match)
+                if not include_set or owner in include_set:
+                    scoped_matches.append(match)
+
+        matches = scoped_matches or all_matches
+        unique_owners = []
+        seen = set()
+        for owner, _archive_key in matches:
+            if owner not in seen:
+                seen.add(owner)
+                unique_owners.append(owner)
+
+        if len(unique_owners) == 1:
+            return unique_owners[0]
+        return ""
 
     @staticmethod
     def _is_effectively_empty_bucket(bucket: Dict[str, str]) -> bool:
@@ -640,6 +1652,9 @@ class RustArchiveBuilder:
             return RustArchiveBuilder._split_extra_blocks(text)
 
         def block_key(block: str) -> str:
+            ast_key = RustArchiveBuilder._extra_block_ast_key(block)
+            if ast_key:
+                return ast_key
             for line in block.splitlines():
                 stripped = line.strip()
                 if stripped:
@@ -676,10 +1691,91 @@ class RustArchiveBuilder:
         merged = "\n\n".join(merged_blocks).strip()
         if not merged:
             return ""
-        return RustArchiveBuilder._dedupe_use_statements(merged).strip() + "\n"
+        merged = RustArchiveBuilder._dedupe_use_statements(merged).strip()
+        merged, _removed_shadowed_imports = RustArchiveBuilder._filter_use_imports_shadowed_by_local_decls(merged)
+        return merged.strip() + "\n" if merged.strip() else ""
+
+    @staticmethod
+    def _outer_attr_key(block: str) -> str:
+        attrs: List[str] = []
+        for raw in (block or "").splitlines():
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            if stripped.startswith("#[") or stripped.startswith("#!["):
+                attrs.append(RustArchiveBuilder._collapse_whitespace(stripped))
+                continue
+            if stripped.startswith("//") or stripped.startswith("///") or stripped.startswith("//!"):
+                continue
+            break
+        return "|".join(attrs)
+
+    @staticmethod
+    def _stable_text_hash(text: str) -> str:
+        normalized = RustArchiveBuilder._collapse_whitespace(text or "")
+        return hashlib.sha256(normalized.encode("utf-8", errors="ignore")).hexdigest()[:16]
+
+    @staticmethod
+    def _extra_block_ast_key(block: str) -> str:
+        items = split_rust_top_level_items_structural(block, tmp_dir=None)
+        if not items or len(items) != 1:
+            return ""
+
+        item = items[0]
+        item_type = item.item_type
+        name = item.name
+        cfg_key = item.cfg_key
+
+        if item_type == "Use":
+            return f"Use:{cfg_key}:{RustArchiveBuilder._collapse_whitespace(item.name or item.code)}"
+        if item_type == "Impl":
+            if " for " in name:
+                # Rust coherence permits only one overlapping implementation for
+                # the same trait/self-type/cfg identity. Body text is not identity.
+                return f"TraitImpl:{cfg_key}:{name}"
+            # Multiple inherent impl blocks for the same type are valid and common.
+            # Keep distinct impl bodies unless they are exact text duplicates.
+            return f"Impl:{cfg_key}:{name}:{RustArchiveBuilder._stable_text_hash(item.code)}"
+        if item_type == "Macro":
+            return f"Macro:{cfg_key}:{name}:{RustArchiveBuilder._stable_text_hash(item.code)}"
+        if item_type in {
+            "Struct",
+            "Enum",
+            "Trait",
+            "Union",
+            "Type",
+            "Const",
+            "Static",
+            "Mod",
+            "ExternCrate",
+        } and name:
+            return f"{item_type}:{cfg_key}:{name}"
+        return ""
 
     @staticmethod
     def _split_extra_blocks(text: str) -> List[str]:
+        ast_items = split_rust_top_level_items_structural(text, tmp_dir=None)
+        if ast_items:
+            lines = (text or "").splitlines(keepends=True)
+            blocks: List[str] = []
+            cursor_line = 0
+            for item in ast_items:
+                start = max(0, item.start_line - 1)
+                end = max(start, item.end_line)
+                leading = "".join(lines[cursor_line:start]).strip()
+                item_text = "".join(lines[start:end]).strip()
+                if leading and item_text:
+                    blocks.append(f"{leading}\n{item_text}".strip())
+                elif item_text:
+                    blocks.append(item_text)
+                elif leading:
+                    blocks.append(leading)
+                cursor_line = end
+            trailing = "".join(lines[cursor_line:]).strip()
+            if trailing:
+                blocks.append(trailing)
+            return [block for block in blocks if block]
+
         blocks = []
         current = []
         for line in (text or "").splitlines():
@@ -784,6 +1880,15 @@ class RustArchiveBuilder:
         text = non_function_content.strip()
         if not text:
             return ""
+
+        # A successfully parsed Rust item stream is already the strongest
+        # available declaration boundary. Keep its original text verbatim so
+        # valid item forms that are not covered by the legacy lexical whitelist
+        # (for example invocation macros such as `thread_local!` or `cfg_if!`)
+        # cannot disappear during archive import synchronization.
+        ast_items = split_rust_top_level_items_structural(text, tmp_dir=None)
+        if ast_items is not None:
+            return text
 
         lines = text.splitlines()
         kept_lines: List[str] = []
@@ -932,12 +2037,54 @@ class RustArchiveBuilder:
 
     @staticmethod
     def _trim_to_function_definition(fn_code: str) -> str:
-        """Drop any non-function prelude accidentally attached to a function chunk."""
+        """Keep complete top-level function items and discard unrelated prelude items."""
+        items = split_rust_top_level_items_structural(fn_code or "", tmp_dir=None)
+        if items:
+            functions = [item for item in items if item.item_type == "Function" and item.name]
+            if functions:
+                primary_name = functions[0].name
+                selected = [item.code.strip() for item in functions if item.name == primary_name]
+                if selected:
+                    return "\n\n".join(selected).strip() + "\n"
+
+        # Parser failures should not silently erase contiguous outer attributes.
+        pending_attributes: List[str] = []
+        attribute_depth = 0
+        in_doc_block = False
         offset = 0
         for raw in fn_code.splitlines(True):
             stripped = raw.strip()
+            if in_doc_block:
+                pending_attributes.append(raw.rstrip())
+                in_doc_block = "*/" not in stripped
+                offset += len(raw)
+                continue
+            if attribute_depth > 0:
+                pending_attributes.append(raw.rstrip())
+                attribute_depth += stripped.count("[") - stripped.count("]")
+                offset += len(raw)
+                continue
+            if stripped.startswith("#[") or stripped.startswith("#!["):
+                pending_attributes.append(raw.rstrip())
+                attribute_depth = stripped.count("[") - stripped.count("]")
+                offset += len(raw)
+                continue
+            if stripped.startswith("///"):
+                pending_attributes.append(raw.rstrip())
+                offset += len(raw)
+                continue
+            if stripped.startswith("/**"):
+                pending_attributes.append(raw.rstrip())
+                in_doc_block = "*/" not in stripped
+                offset += len(raw)
+                continue
             if stripped and RustArchiveBuilder._line_starts_with_fn_decl(stripped):
-                return fn_code[offset:].strip() + "\n"
+                function_text = fn_code[offset:].strip()
+                if pending_attributes:
+                    function_text = "\n".join(pending_attributes + [function_text])
+                return function_text.strip() + "\n"
+            if stripped:
+                pending_attributes = []
             offset += len(raw)
         return ""
 
@@ -1148,6 +2295,43 @@ class RustArchiveBuilder:
         return "\n".join(normalized)
 
     @staticmethod
+    def _parse_use_line_for_dedupe(line: str) -> Tuple[str, List[str]]:
+        """Parse `use` lines for canonical rendering without changing `self`.
+
+        In a grouped import, `self` is syntax that imports the base module. Turning
+        it into the base module's final path segment changes the path from
+        `crate::ast::{self, UnitAst}` to `crate::ast::{ast, UnitAst}`, which asks
+        Rust for a non-existent `crate::ast::ast` child module.
+        """
+        stripped = (line or "").strip()
+        if not stripped or not stripped.endswith(";"):
+            return "", []
+
+        payload = stripped[:-1].strip()
+        if payload.startswith("pub "):
+            payload = payload[4:].lstrip()
+        if not payload.startswith("use "):
+            return "", []
+
+        clause = payload[4:].strip()
+        group_marker = "::{"
+        if clause.endswith("}") and group_marker in clause:
+            base_path, grouped = clause.rsplit(group_marker, 1)
+            grouped = grouped[:-1]
+            imports = [
+                RustArchiveBuilder._collapse_whitespace(item.strip())
+                for item in RustArchiveBuilder._split_top_level_items(grouped)
+                if item.strip()
+            ]
+            return base_path.strip(), imports
+
+        if "::" in clause:
+            base_path, token = clause.rsplit("::", 1)
+            token = RustArchiveBuilder._collapse_whitespace(token.strip())
+            return base_path.strip(), [token] if token else []
+        return clause, []
+
+    @staticmethod
     def _dedupe_use_statements(module_text: str) -> str:
         """Drop duplicate `use ...;` lines introduced by iterative merges.
 
@@ -1158,8 +2342,9 @@ class RustArchiveBuilder:
         lines = module_text.splitlines()
         seen_use_keys: Set[str] = set()
         kept: List[str] = []
-        grouped_symbols: Dict[str, Set[str]] = defaultdict(set)
+        grouped_symbols: Dict[str, Dict[str, str]] = defaultdict(dict)
         grouped_order: List[str] = []
+        seen_import_identities: Set[Tuple[str, str]] = set()
         marker_prefix = "__USE_GROUP_MARKER__"
         marker_index = 0
 
@@ -1168,22 +2353,72 @@ class RustArchiveBuilder:
                 return False
             if stripped.startswith("pub use "):
                 return False
-            if " as " in stripped:
-                return False
-            if "*" in stripped:
+            if any("*" in symbol or "{" in symbol or "}" in symbol for symbol in symbols):
                 return False
             return True
 
-        for line in lines:
+        def has_immediate_outer_attr(idx: int) -> bool:
+            j = idx - 1
+            if j < 0:
+                return False
+            stripped_prev = lines[j].strip()
+            return stripped_prev.startswith("#[") or stripped_prev.startswith("#![")
+
+        def local_binding(base_path: str, token: str) -> str:
+            normalized = RustArchiveBuilder._collapse_whitespace(token)
+            if " as " in normalized:
+                alias = normalized.rsplit(" as ", 1)[1].strip()
+                return alias if alias.isidentifier() else normalized
+            if normalized == "self":
+                name = base_path.rsplit("::", 1)[-1].strip()
+                return name if name.isidentifier() else normalized
+            name = normalized.rsplit("::", 1)[-1].strip()
+            return name if name.isidentifier() else normalized
+
+        def import_identity(base_path: str, token: str) -> Tuple[str, str]:
+            normalized = RustArchiveBuilder._collapse_whitespace(token)
+            imported = normalized
+            if " as " in normalized:
+                imported = normalized.rsplit(" as ", 1)[0].strip()
+            if imported == "self":
+                full_path = base_path
+            else:
+                full_path = f"{base_path}::{imported}" if base_path else imported
+            return (
+                RustArchiveBuilder._collapse_whitespace(full_path),
+                local_binding(base_path, normalized),
+            )
+
+        for idx, line in enumerate(lines):
             stripped = line.strip()
-            base_path, symbols = RustArchiveBuilder._parse_use_line(stripped)
+            starts_use = stripped.startswith("use ") or stripped.startswith("pub use ")
+            if starts_use and has_immediate_outer_attr(idx):
+                kept.append(line)
+                continue
+
+            base_path, symbols = RustArchiveBuilder._parse_use_line_for_dedupe(stripped)
             if can_group_use(stripped, base_path, symbols):
                 if base_path not in grouped_symbols:
                     grouped_order.append(base_path)
                     marker = f"{marker_prefix}{marker_index}"
                     marker_index += 1
                     kept.append(marker)
-                grouped_symbols[base_path].update(sym for sym in symbols if sym and sym.isidentifier())
+                grouped = grouped_symbols[base_path]
+                for symbol in symbols:
+                    if not symbol:
+                        continue
+                    identity = import_identity(base_path, symbol)
+                    if identity in seen_import_identities:
+                        continue
+                    seen_import_identities.add(identity)
+                    binding = local_binding(base_path, symbol)
+                    previous = grouped.get(binding)
+                    if previous is None:
+                        grouped[binding] = symbol
+                    elif " as " in symbol and " as " not in previous:
+                        grouped[binding] = symbol
+                    elif " as " in symbol and " as " in previous:
+                        grouped[binding] = symbol
                 continue
 
             if base_path:
@@ -1195,10 +2430,10 @@ class RustArchiveBuilder:
 
         grouped_lines: Dict[str, str] = {}
         for base_path in grouped_order:
-            symbols = sorted(grouped_symbols.get(base_path, set()))
+            symbols = sorted(grouped_symbols.get(base_path, {}).values())
             if not symbols:
                 continue
-            if len(symbols) == 1:
+            if len(symbols) == 1 and symbols[0] != "self":
                 grouped_lines[base_path] = f"use {base_path}::{symbols[0]};"
             else:
                 grouped_lines[base_path] = f"use {base_path}::{{{', '.join(symbols)}}};"
@@ -1221,6 +2456,47 @@ class RustArchiveBuilder:
     def _build_source_template(self, archive: Dict[str, Dict[str, str]], source_name: str) -> str:
         return self._renderer().build_source_template(archive, source_name)
 
+    def build_archive_from_module_sources(
+        self,
+        module_sources: Dict[str, str],
+        previous_archive: Optional[Dict[str, Dict[str, str]]] = None,
+    ) -> Dict[str, Dict[str, str]]:
+        """Derive function scheduling buckets from authoritative Rust modules."""
+        previous_archive = previous_archive or {}
+        derived: Dict[str, Dict[str, str]] = {}
+        for source_name, module_text in module_sources.items():
+            split = split_rust_code_structural(module_text, tmp_dir=None)
+            record_ast_split_result(split.ast_ok, split.fallback_used)
+            bucket: Dict[str, str] = {}
+            if split.non_function_content.strip():
+                extra = split.non_function_content.strip()
+                bucket["extra"] = extra if extra.endswith("\n") else extra + "\n"
+
+            previous_keys_by_rust_name: Dict[str, List[str]] = defaultdict(list)
+            for archive_key, code in (previous_archive.get(source_name, {}) or {}).items():
+                if archive_key == "extra":
+                    continue
+                rust_name = self._extract_rust_function_name_from_code(code)
+                if rust_name:
+                    previous_keys_by_rust_name[
+                        canonical_rust_identifier(rust_name)
+                    ].append(archive_key)
+
+            for rust_name, code in split.function_content_dict.items():
+                rust_identity = canonical_rust_identifier(rust_name)
+                previous_keys = previous_keys_by_rust_name.get(rust_identity, [])
+                archive_key = (
+                    previous_keys[0]
+                    if len(previous_keys) == 1
+                    else rust_identity
+                )
+                normalized = code.strip()
+                if not self._is_test_source(source_name):
+                    normalized = self._ensure_public_function(normalized + "\n").strip()
+                bucket[archive_key] = normalized if normalized.endswith("\n") else normalized + "\n"
+            derived[source_name] = bucket
+        return derived
+
     def _build_module_sources(
         self,
         archive: Dict[str, Dict[str, str]],
@@ -1234,6 +2510,28 @@ class RustArchiveBuilder:
         # Keep std imports model/compiler-driven for better generalization.
         _ = current_body
         return []
+
+    @staticmethod
+    def _extract_type_declaration_fingerprints(extra_content: str) -> Dict[str, str]:
+        """Return canonical syn-AST fingerprints for unambiguous type declarations."""
+        items = split_rust_top_level_items_structural(extra_content or "", tmp_dir=None)
+        if not items:
+            return {}
+
+        fingerprints_by_name: Dict[str, Set[str]] = defaultdict(set)
+        supported_kinds = {"Struct", "Enum", "Union", "Type"}
+        for item in items:
+            if item.item_type not in supported_kinds or not item.name or not item.canonical:
+                continue
+            payload = f"{item.item_type}:{item.canonical}"
+            fingerprint = hashlib.sha256(payload.encode("utf-8", errors="ignore")).hexdigest()
+            fingerprints_by_name[item.name].add(fingerprint)
+
+        return {
+            name: next(iter(fingerprints))
+            for name, fingerprints in fingerprints_by_name.items()
+            if len(fingerprints) == 1
+        }
 
     def _extract_export_names(self, source_name: str, source_bucket: Dict[str, str]) -> Set[str]:
         names: Set[str] = set()
@@ -1261,6 +2559,7 @@ class RustArchiveBuilder:
         current_body: str,
         archive: Dict[str, Dict[str, str]],
         dep_sources: List[str],
+        module_name_resolver=None,
     ) -> List[str]:
         if not dep_sources or not self.enable_dependency_import_guessing:
             return []
@@ -1301,7 +2600,11 @@ class RustArchiveBuilder:
 
         dep_imports: List[str] = []
         for dep in dep_sources:
-            module_name = normalize_rust_module_name(dep)
+            module_name = (
+                module_name_resolver(dep)
+                if callable(module_name_resolver)
+                else normalize_rust_module_name(dep)
+            )
             already_imported = existing_dep_imports.get(module_name, set())
             used_names = []
             for name in sorted(dep_exports.get(dep, set())):
@@ -1324,31 +2627,41 @@ class RustArchiveBuilder:
         extra_content: str,
         dep_exports_by_module: Dict[str, Set[str]],
         hinted_dep_modules: Optional[Set[str]] = None,
+        dep_declarations_by_module: Optional[Dict[str, Dict[str, str]]] = None,
     ) -> Tuple[str, List[str]]:
-        """Remove local declarations that shadow imported dependency symbols."""
+        """Remove only AST-equivalent local types with one explicit provider."""
         text = (extra_content or "").strip()
         if not text or not dep_exports_by_module:
             return text, []
 
-        active_dep_modules: Set[str] = set()
-        for raw in text.splitlines():
-            dep_module, _ = RustArchiveBuilder._parse_use_crate_line(raw.strip())
-            if dep_module and dep_module in dep_exports_by_module:
-                active_dep_modules.add(dep_module)
+        explicit_providers: Dict[str, Set[str]] = defaultdict(set)
+        normalized_imports = RustArchiveBuilder._normalize_multiline_use_statements(text)
+        for raw in normalized_imports.splitlines():
+            dep_module, imported_names = RustArchiveBuilder._parse_use_crate_line(raw.strip())
+            if not dep_module or dep_module not in dep_exports_by_module:
+                continue
+            for name in imported_names:
+                if name in dep_exports_by_module.get(dep_module, set()):
+                    explicit_providers[name].add(dep_module)
 
-        if hinted_dep_modules:
-            for dep_module in hinted_dep_modules:
-                if dep_module in dep_exports_by_module:
-                    active_dep_modules.add(dep_module)
-
-        if not active_dep_modules:
-            return text, []
-
+        # Dependency hints are useful for proposing imports, but are not proof that
+        # a local declaration is a duplicate of any dependency declaration.
+        _ = hinted_dep_modules
+        local_declarations = RustArchiveBuilder._extract_type_declaration_fingerprints(text)
+        dependency_declarations = dep_declarations_by_module or {}
         shadow_symbols: Set[str] = set()
-        for dep_module in active_dep_modules:
-            shadow_symbols.update(dep_exports_by_module.get(dep_module, set()))
+        for symbol, providers in explicit_providers.items():
+            if len(providers) != 1:
+                continue
+            provider = next(iter(providers))
+            local_fingerprint = local_declarations.get(symbol)
+            provider_fingerprint = dependency_declarations.get(provider, {}).get(symbol)
+            if local_fingerprint and local_fingerprint == provider_fingerprint:
+                shadow_symbols.add(symbol)
+
         if not shadow_symbols:
-            return text, []
+            cleaned, _ = RustArchiveBuilder._filter_use_imports_shadowed_by_local_decls(text)
+            return cleaned, []
 
         lines = text.splitlines()
         kept: List[str] = []
@@ -1403,6 +2716,7 @@ class RustArchiveBuilder:
             i += 1
 
         cleaned = "\n".join(kept).strip()
+        cleaned, _ = RustArchiveBuilder._filter_use_imports_shadowed_by_local_decls(cleaned)
         return cleaned, sorted(set(removed))
 
     def _build_source_body_for_import_sync(
@@ -1446,9 +2760,16 @@ class RustArchiveBuilder:
 
         current_body = self._build_source_body_for_import_sync(source_name, per_source)
         dep_sources = self._collect_source_dependency_sources(source_name, include_file_set)
+        module_names = RustModuleNameRegistry(archive.keys())
 
         dep_exports_by_module = {
-            normalize_rust_module_name(dep): self._extract_export_names(dep, archive.get(dep, {}))
+            module_names.module_for_source(dep): self._extract_export_names(dep, archive.get(dep, {}))
+            for dep in dep_sources
+        }
+        dep_declarations_by_module = {
+            module_names.module_for_source(dep): self._extract_type_declaration_fingerprints(
+                (archive.get(dep, {}) or {}).get("extra", "")
+            )
             for dep in dep_sources
         }
         old_extra = (per_source.get("extra", "") or "").strip()
@@ -1456,10 +2777,11 @@ class RustArchiveBuilder:
             old_extra,
             dep_exports_by_module,
             hinted_dep_modules=(
-                {normalize_rust_module_name(dep) for dep in dep_sources}
+                {module_names.module_for_source(dep) for dep in dep_sources}
                 if self.enable_dependency_import_guessing
                 else None
             ),
+            dep_declarations_by_module=dep_declarations_by_module,
         )
         cleaned_extra, restored_owned = self._preserve_owned_declaration_blocks(
             source_name,
@@ -1475,7 +2797,12 @@ class RustArchiveBuilder:
                 )
 
         std_imports = self._build_std_imports(current_body)
-        dep_imports = self._build_dependency_imports(current_body, archive, dep_sources)
+        dep_imports = self._build_dependency_imports(
+            current_body,
+            archive,
+            dep_sources,
+            module_name_resolver=module_names.module_for_source,
+        )
 
         import_lines = [line.strip() for line in (std_imports + dep_imports) if line.strip()]
         if not import_lines:
@@ -1492,7 +2819,7 @@ class RustArchiveBuilder:
         if not merged_extra:
             return
 
-        module_name = normalize_rust_module_name(source_name)
+        module_name = module_names.module_for_source(source_name)
         merged_extra = self._drop_self_module_use_imports(merged_extra, module_name)
         merged_extra = self._dedupe_use_statements(merged_extra).strip()
         merged_extra, restored_owned_after_import = self._preserve_owned_declaration_blocks(
@@ -1512,6 +2839,7 @@ class RustArchiveBuilder:
         self,
         archive: Dict[str, Dict[str, str]],
         include_files: Optional[List[str]] = None,
+        sources_to_sync: Optional[List[str]] = None,
     ) -> None:
         """Persist crate-local imports back into archive `extra` fields.
 
@@ -1522,16 +2850,114 @@ class RustArchiveBuilder:
         if not isinstance(archive, dict):
             return
 
-        if include_files:
+        if sources_to_sync is not None:
+            allowed_sources = set(include_files or archive.keys())
+            sources = [
+                name
+                for name in dict.fromkeys(sources_to_sync)
+                if name in archive and name in allowed_sources
+            ]
+        elif include_files:
             sources = [name for name in include_files if name in archive]
         else:
             sources = [name for name in self.source_names if name in archive]
             if not sources:
                 sources = [name for name in archive.keys() if isinstance(archive.get(name), dict)]
 
-        include_file_set = set(sources)
+        include_file_set = set(include_files or sources)
+        alias_scope = (
+            [name for name in include_files if name in archive]
+            if include_files
+            else sources
+        )
+        self._prune_cross_module_rust_fn_aliases(archive, alias_scope)
         for source_name in sources:
             self._persist_imports_for_source(archive, source_name, include_file_set)
+
+    def _prune_cross_module_rust_fn_aliases(
+        self,
+        archive: Dict[str, Dict[str, str]],
+        sources: List[str],
+    ) -> None:
+        by_rust_fn: Dict[str, List[Tuple[str, str, str, bool]]] = defaultdict(list)
+        data_manager = getattr(self, "data_manager", None)
+
+        for source_name in sources:
+            bucket = archive.get(source_name)
+            if not isinstance(bucket, dict):
+                continue
+            for archive_key, code in bucket.items():
+                if archive_key == "extra" or not (code or "").strip():
+                    continue
+                rust_fn_name = self._extract_rust_function_name_from_code(code)
+                if not rust_fn_name:
+                    continue
+                mapped_source = ""
+                if data_manager is not None:
+                    try:
+                        mapped_source = data_manager.get_source_name_by_func_name(
+                            archive_key,
+                            respect_scope=False,
+                        )
+                    except Exception:
+                        mapped_source = ""
+                    if not mapped_source:
+                        try:
+                            mapped_source = data_manager.get_source_name_by_func_name(
+                                rust_fn_name,
+                                respect_scope=False,
+                            )
+                        except Exception:
+                            mapped_source = ""
+                has_owner_hint = bool(mapped_source and mapped_source == source_name)
+                by_rust_fn[canonical_rust_identifier(rust_fn_name)].append(
+                    (source_name, archive_key, code, has_owner_hint)
+                )
+
+        for rust_fn_name, records in by_rust_fn.items():
+            if len(records) < 2:
+                continue
+            owner_hints = []
+            seen = set()
+            for source_name, _archive_key, _code, has_owner_hint in records:
+                if has_owner_hint and source_name not in seen:
+                    seen.add(source_name)
+                    owner_hints.append(source_name)
+            if len(owner_hints) != 1:
+                continue
+
+            canonical_source = owner_hints[0]
+            canonical_code = ""
+            for source_name, _archive_key, code, has_owner_hint in records:
+                if source_name == canonical_source and has_owner_hint:
+                    canonical_code = code
+                    break
+            if not canonical_code:
+                continue
+
+            dropped: List[str] = []
+            for source_name, archive_key, code, _has_owner_hint in records:
+                if source_name == canonical_source:
+                    continue
+                # Rust function names are module-scoped.  A matching bare name
+                # in another module is not an alias unless the stored function
+                # is also the same implementation.  This protects legitimate
+                # same-named C statics and generated module-local helpers.
+                if self._collapse_whitespace(code) != self._collapse_whitespace(
+                    canonical_code
+                ):
+                    continue
+                if not self._should_replace_same_rust_fn_alias(code, canonical_code):
+                    continue
+                bucket = archive.get(source_name)
+                if isinstance(bucket, dict) and archive_key in bucket:
+                    bucket.pop(archive_key, None)
+                    dropped.append(f"{source_name}:{archive_key}")
+
+            if dropped:
+                self.logger.info(
+                    f"[RUST-FN-CROSS-OWNER-PRUNE] rust_fn={rust_fn_name} owner={canonical_source} dropped={','.join(dropped[:8])}"
+                )
 
     @staticmethod
     def _collect_response_local_helpers(

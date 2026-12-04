@@ -5,33 +5,12 @@ import re
 from collections import defaultdict
 import clang.cindex
 from clang.cindex import Config, Index, CursorKind, TypeKind
+from src.pipeline.c_declarations import (
+    ensure_libclang_available,
+    extract_declaration_sidecar,
+)
 
-# 尝试配置 libclang 路径
-# 优先查找常见的 libclang.so 路径，或者依赖系统配置
-potential_paths = [
-    '/usr/lib/libclang.so',
-    '/usr/lib/llvm-14/lib/libclang.so.1',
-    '/usr/lib/llvm-14/lib/libclang.so',
-    '/usr/lib64/libclang.so',
-]
-
-libclang_found = False
-# 如果已经设置了就不再设置
-if not Config.library_file:
-    for path in potential_paths:
-        if os.path.exists(path):
-            Config.set_library_file(path)
-            libclang_found = True
-            break
-
-if not libclang_found:
-    # 尝试让 python 自动寻找，或者如果不设置也能工作（依赖 LD_LIBRARY_PATH）
-    try:
-        # 简单的测试一下
-        Index.create()
-    except Exception:
-        # 如果还是不行，打印警告
-        print("Warning: Could not find libclang.so. Please ensure clang is installed or set LD_LIBRARY_PATH.")
+ensure_libclang_available()
 
 try:
     from ctags_parse import extract_info_from_c_file
@@ -210,7 +189,7 @@ def _sanitize_extra_content(extra_text):
 
     cleaned = "\n".join(cleaned_lines).strip()
     if len(cleaned) > 10000:
-        cleaned = cleaned[:10000].rstrip() + "\n/* extra truncated */"
+        return "/* complete non-function declarations are stored in decl_json */"
     return cleaned
 
 # 针对src/test文件
@@ -242,6 +221,28 @@ def content_extract(func_json_path, read_c_path, save_json_path):
             root_cursor = parse_c_file(filename)
             if not root_cursor:
                 continue
+
+            declaration_output_dir = os.path.join(
+                os.path.dirname(output_json_path),
+                "decl_json",
+            )
+            declaration_sidecar_path = os.path.join(
+                declaration_output_dir,
+                f"{file_name}.json",
+            )
+            declaration_sidecar = extract_declaration_sidecar(
+                filename,
+                owner=file_name,
+                output_path=declaration_sidecar_path,
+                strict=False,
+            )
+            if declaration_sidecar.get("status") == "partial":
+                print(
+                    "Warning: declaration sidecar is partial: "
+                    f"{declaration_sidecar_path} "
+                    f"blocking_diagnostics={len(declaration_sidecar.get('blocking_diagnostics', []))} "
+                    f"skipped_declarations={len(declaration_sidecar.get('skipped_declarations', []))}"
+                )
 
             result = {}
             all_function_lines = set()

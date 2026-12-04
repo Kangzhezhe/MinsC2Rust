@@ -15,6 +15,7 @@ from cc_mini.llm import (
     _OpenAIStream,
 )
 from cc_mini.permissions import PermissionChecker
+from cc_mini.tools.base import Tool, ToolResult
 from cc_mini.tools.finish import FinishTool
 
 
@@ -186,8 +187,260 @@ class ThinkingRequestTest(unittest.TestCase):
         self.assertEqual(response.content, [{"type": "text", "text": "ok"}])
         self.assertEqual(created["extra_body"], {"enable_thinking": True})
 
+    def test_openai_create_message_requires_a_tool_for_finish_based_agents(self):
+        created = {}
+
+        class _Completions:
+            def create(self, **kwargs):
+                created.update(kwargs)
+
+                class _Response:
+                    choices = [
+                        type(
+                            "Choice",
+                            (),
+                            {
+                                "message": {
+                                    "content": None,
+                                    "tool_calls": [
+                                        {
+                                            "id": "call-1",
+                                            "function": {
+                                                "name": "finish",
+                                                "arguments": "{}",
+                                            },
+                                        }
+                                    ],
+                                },
+                                "finish_reason": "tool_calls",
+                            },
+                        )()
+                    ]
+                    usage = None
+
+                return _Response()
+
+        class _Client:
+            chat = type("Chat", (), {"completions": _Completions()})()
+
+        client = object.__new__(__import__("cc_mini.llm", fromlist=["LLMClient"]).LLMClient)
+        client._openai_create_message(
+            client=_Client(),
+            base_url="http://127.0.0.1:7005/v1",
+            model="deepseek-expert",
+            max_tokens=8192,
+            messages=[{"role": "user", "content": "inspect the workspace"}],
+            system=None,
+            tools=[
+                {
+                    "name": "finish",
+                    "description": "finish the task",
+                    "input_schema": {"type": "object", "properties": {}},
+                }
+            ],
+            effort=None,
+            openai_extra_body=None,
+            thinking=LLMThinkingConfig(enabled=False),
+        )
+
+        self.assertEqual(created["tool_choice"], "required")
+
+    def test_openai_create_message_retries_without_rejected_tool_choice(self):
+        calls = []
+
+        class _UnsupportedToolChoice(Exception):
+            status_code = 400
+            body = {
+                "error": {
+                    "message": "Thinking mode does not support this tool_choice.",
+                    "code": "400001",
+                }
+            }
+
+        class _Completions:
+            def create(self, **kwargs):
+                calls.append(dict(kwargs))
+                if len(calls) == 1:
+                    raise _UnsupportedToolChoice()
+
+                class _Response:
+                    choices = [
+                        type(
+                            "Choice",
+                            (),
+                            {
+                                "message": {
+                                    "content": None,
+                                    "tool_calls": [
+                                        {
+                                            "id": "call-1",
+                                            "function": {
+                                                "name": "Bash",
+                                                "arguments": '{"command":"cargo test"}',
+                                            },
+                                        }
+                                    ],
+                                },
+                                "finish_reason": "tool_calls",
+                            },
+                        )()
+                    ]
+                    usage = None
+
+                return _Response()
+
+        class _Client:
+            chat = type("Chat", (), {"completions": _Completions()})()
+
+        client = object.__new__(__import__("cc_mini.llm", fromlist=["LLMClient"]).LLMClient)
+        client._unsupported_required_tool_choice = set()
+        tools = [
+            {
+                "name": "finish",
+                "description": "finish the task",
+                "input_schema": {"type": "object", "properties": {}},
+            }
+        ]
+
+        first = client._openai_create_message(
+            client=_Client(),
+            base_url="https://provider.example/v1",
+            model="deepseek-v4-flash",
+            max_tokens=8192,
+            messages=[{"role": "user", "content": "run tests"}],
+            system=None,
+            tools=tools,
+            effort=None,
+            openai_extra_body=None,
+            thinking=LLMThinkingConfig(enabled=True),
+        )
+        second = client._openai_create_message(
+            client=_Client(),
+            base_url="https://provider.example/v1",
+            model="deepseek-v4-flash",
+            max_tokens=8192,
+            messages=[{"role": "user", "content": "run tests again"}],
+            system=None,
+            tools=tools,
+            effort=None,
+            openai_extra_body=None,
+            thinking=LLMThinkingConfig(enabled=True),
+        )
+
+        self.assertEqual(first.content[0]["type"], "tool_use")
+        self.assertEqual(second.content[0]["type"], "tool_use")
+        self.assertEqual(calls[0]["tool_choice"], "required")
+        self.assertNotIn("tool_choice", calls[1])
+        self.assertNotIn("tool_choice", calls[2])
+
+    def test_openai_stream_retries_without_rejected_tool_choice(self):
+        calls = []
+        compatibility_events = []
+
+        class _UnsupportedToolChoice(Exception):
+            status_code = 400
+            body = {
+                "error": {
+                    "message": "Thinking mode does not support this tool_choice.",
+                    "code": "400001",
+                }
+            }
+
+        class _Completions:
+            def create(self, **kwargs):
+                calls.append(dict(kwargs))
+                if len(calls) == 1:
+                    raise _UnsupportedToolChoice()
+                return iter(
+                    [
+                        {
+                            "choices": [
+                                {
+                                    "finish_reason": "tool_calls",
+                                    "delta": {
+                                        "tool_calls": [
+                                            {
+                                                "index": 0,
+                                                "id": "call-1",
+                                                "function": {
+                                                    "name": "Bash",
+                                                    "arguments": '{"command":"cargo test"}',
+                                                },
+                                            }
+                                        ]
+                                    },
+                                }
+                            ]
+                        }
+                    ]
+                )
+
+        class _Client:
+            chat = type("Chat", (), {"completions": _Completions()})()
+
+        stream = _OpenAIStream(
+            client=_Client(),
+            model="deepseek-v4-flash",
+            max_tokens=8192,
+            messages=[{"role": "user", "content": "run tests"}],
+            system=None,
+            tools=[
+                {
+                    "name": "finish",
+                    "description": "finish the task",
+                    "input_schema": {"type": "object", "properties": {}},
+                }
+            ],
+            effort=None,
+            openai_extra_body=None,
+            thinking=LLMThinkingConfig(enabled=True),
+            required_tool_choice_rejected=compatibility_events.append,
+        )
+
+        with stream as active:
+            list(active.text_stream)
+            final = active.get_final_message()
+
+        self.assertEqual(final.content[0]["type"], "tool_use")
+        self.assertEqual(calls[0]["tool_choice"], "required")
+        self.assertNotIn("tool_choice", calls[1])
+        self.assertEqual(len(compatibility_events), 1)
+
 
 class ThinkingMessageTest(unittest.TestCase):
+    def test_openai_conversion_splits_tool_results_from_following_user_text(self):
+        messages = [
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "call-1",
+                        "name": "Bash",
+                        "input": {"command": "true"},
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "call-1",
+                        "content": "ok",
+                        "is_error": False,
+                    },
+                    {"type": "text", "text": "Summarize the conversation."},
+                ],
+            },
+        ]
+
+        converted = _to_openai_messages(None, messages)
+
+        self.assertEqual([message["role"] for message in converted], ["assistant", "tool", "user"])
+        self.assertEqual(converted[1]["tool_call_id"], "call-1")
+        self.assertEqual(converted[2]["content"], [{"type": "text", "text": "Summarize the conversation."}])
+
     def test_reasoning_is_preserved_with_tool_calls_when_enabled(self):
         message = {
             "content": None,
@@ -494,6 +747,114 @@ class _ReasoningClient:
         return False
 
 
+class _SequentialFinishClient(_ReasoningClient):
+    def __init__(self):
+        self.calls = []
+
+    def create_message(self, **kwargs):
+        self.calls.append(_to_openai_messages(None, kwargs["messages"]))
+        call_number = len(self.calls)
+        return LLMMessage(
+            content=[
+                {
+                    "type": "tool_use",
+                    "id": f"finish-{call_number}",
+                    "name": "finish",
+                    "input": {"final_answer": f"done-{call_number}"},
+                },
+            ]
+        )
+
+
+class _StructuredFinishClient(_ReasoningClient):
+    def create_message(self, **kwargs):
+        return LLMMessage(
+            content=[
+                {
+                    "type": "tool_use",
+                    "id": "finish-structured",
+                    "name": "finish",
+                    "input": {"final_answer": {"status": "done", "cases": []}},
+                },
+            ]
+        )
+
+
+class _FinishGateTool(FinishTool):
+    def __init__(self):
+        self.calls = 0
+
+    def validate_finish(self, final_answer):
+        self.calls += 1
+        if self.calls == 1:
+            return ToolResult(
+                content="blackbox acceptance is still fail; continue repairing",
+                is_error=True,
+            )
+        return None
+
+
+class _AlwaysOpenFinishGate(FinishTool):
+    def validate_finish(self, final_answer):
+        return None
+
+
+class _MutationTool(Tool):
+    def __init__(self):
+        self.calls = 0
+
+    @property
+    def name(self):
+        return "Mutate"
+
+    @property
+    def description(self):
+        return "mutate the workspace"
+
+    @property
+    def input_schema(self):
+        return {"type": "object", "properties": {}}
+
+    def execute(self, **kwargs):
+        self.calls += 1
+        return ToolResult(content="mutated")
+
+
+class _FinishAndMutationClient(_ReasoningClient):
+    def __init__(self):
+        self.calls = 0
+
+    def create_message(self, **kwargs):
+        self.calls += 1
+        if self.calls == 1:
+            return LLMMessage(
+                content=[
+                    {
+                        "type": "tool_use",
+                        "id": "finish-1",
+                        "name": "finish",
+                        "input": {"final_answer": "premature"},
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "mutate-1",
+                        "name": "Mutate",
+                        "input": {},
+                    },
+                ]
+            )
+        return LLMMessage(
+            content=[
+                {
+                    "type": "tool_use",
+                    "id": "finish-2",
+                    "name": "finish",
+                    "input": {"final_answer": "done"},
+                }
+            ]
+        )
+
+
 class ThinkingEventTest(unittest.TestCase):
     def test_engine_yields_reasoning_before_tool_use(self):
         engine = Engine(
@@ -509,4 +870,81 @@ class ThinkingEventTest(unittest.TestCase):
         events = list(engine.submit("hi"))
 
         self.assertIn(("reasoning", "Need to run tests."), events)
+        self.assertIn(("text", "done\n"), events)
+
+    def test_engine_serializes_structured_finish_answer(self):
+        engine = Engine(
+            tools=[FinishTool()],
+            system_prompt="system",
+            permission_checker=PermissionChecker(auto_approve=True),
+            provider="openai",
+            api_key="primary-key",
+            stream=False,
+        )
+        engine._client = _StructuredFinishClient()
+
+        events = list(engine.submit("hi"))
+
+        self.assertIn(("text", '{"status": "done", "cases": []}\n'), events)
+
+    def test_next_submit_keeps_finish_result_separate_from_new_user_prompt(self):
+        engine = Engine(
+            tools=[FinishTool()],
+            system_prompt="system",
+            permission_checker=PermissionChecker(auto_approve=True),
+            provider="openai",
+            api_key="primary-key",
+            stream=False,
+        )
+        client = _SequentialFinishClient()
+        engine._client = client
+
+        list(engine.submit("first task"))
+        list(engine.submit("second task"))
+
+        second_request = client.calls[1]
+        self.assertEqual(
+            [message["role"] for message in second_request],
+            ["user", "assistant", "tool", "user"],
+        )
+        self.assertEqual(second_request[2]["tool_call_id"], "finish-1")
+        self.assertEqual(second_request[3]["content"], "second task")
+
+    def test_finish_gate_rejects_early_finish_and_continues_turn(self):
+        finish = _FinishGateTool()
+        engine = Engine(
+            tools=[finish],
+            system_prompt="system",
+            permission_checker=PermissionChecker(auto_approve=True),
+            provider="openai",
+            api_key="primary-key",
+            stream=False,
+        )
+        client = _SequentialFinishClient()
+        engine._client = client
+
+        events = list(engine.submit("repair task"))
+
+        self.assertEqual(finish.calls, 2)
+        self.assertEqual(len(client.calls), 2)
+        self.assertIn(("text", "done-2\n"), events)
+
+    def test_gated_finish_must_be_the_only_tool_call_in_its_batch(self):
+        finish = _AlwaysOpenFinishGate()
+        mutation = _MutationTool()
+        engine = Engine(
+            tools=[finish, mutation],
+            system_prompt="system",
+            permission_checker=PermissionChecker(auto_approve=True),
+            provider="openai",
+            api_key="primary-key",
+            stream=False,
+        )
+        client = _FinishAndMutationClient()
+        engine._client = client
+
+        events = list(engine.submit("repair task"))
+
+        self.assertEqual(mutation.calls, 1)
+        self.assertEqual(client.calls, 2)
         self.assertIn(("text", "done\n"), events)

@@ -78,9 +78,25 @@ git clone https://github.com/Kangzhezhe/MinsC2Rust.git
 cd MinsC2Rust
 
 curl -LsSf https://astral.sh/uv/install.sh | sh
-uv venv --python 3.12
+UV_PROJECT_ENVIRONMENT="$PWD/.venv" uv sync --project Tool --locked --python 3.12 --no-install-project
 source .venv/bin/activate
-uv pip install -r Tool/requirements.txt
+```
+
+### Local checks without model access
+
+Run these commands from the repository root. CMake generates the build directory
+and compilation database from the current checkout.
+
+```bash
+cmake -S benchmarks/arraylist -B benchmarks/arraylist/build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+cmake --build benchmarks/arraylist/build
+ctest --test-dir benchmarks/arraylist/build --output-on-failure
+
+cp -n configs/config.example.ini configs/config.ini
+(
+  cd Tool
+  ../.venv/bin/python -m pytest -q Tool_py/tests/test_parse_config.py Tool_py/tests/test_smoke_runner.py Tool_py/tests/test_blackbox_schema.py
+)
 ```
 
 ## Configuration
@@ -132,6 +148,12 @@ Run the small `arraylist` smoke benchmark:
 ./scripts/smoke_test.sh
 ```
 
+The script builds the compilation database for the current checkout, calls the
+configured model and checks the exported Rust project with Cargo. Set
+`SMOKE_REFERENCE_OUTPUT=/path/to/reference` to also compare against a prior run.
+Record the model, service version, and commit when reproducing an experiment.
+
+
 Important output:
 
 ```text
@@ -152,7 +174,13 @@ run.
 
 After setting `configs/config.ini` and `.cc-mini.toml`, run:
 
+Generate the compilation databases from the repository root, then start the
+translation from `Tool/`.
+
 ```bash
+cmake -S benchmarks/c-algorithm -B benchmarks/c-algorithm/build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+cmake -S benchmarks/crown/Input -B benchmarks/crown/Input/build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+
 cd Tool
 ./run.sh ../configs/config_c_algorithm.ini
 ./run.sh ../configs/config_crown.ini

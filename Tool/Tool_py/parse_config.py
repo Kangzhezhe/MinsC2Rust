@@ -63,6 +63,14 @@ def _resolve_env_reference(raw_value: str) -> str:
     return os.getenv(env_name, "")
 
 
+def get_project_kind(config) -> str:
+    """Return the high-level project kind with a conservative default."""
+    if not config.has_section("Project"):
+        return "library"
+    value = str(config.get("Project", "kind", fallback="library") or "").strip().lower()
+    return value or "library"
+
+
 def _split_inherited_config_paths(raw_value: str):
     value = str(raw_value or "").strip()
     if not value:
@@ -214,6 +222,17 @@ def setup_project_directories(config, project_paths=None):
     )
 
     params = {key: _parse_param_value(config.get('Params', key)) for key in config['Params']}
+    params["project_kind"] = get_project_kind(config)
+    params["c_source_root"] = config["Paths"].get("src_dir", "")
+    params["target_manifest_path"] = os.path.join(tmp_dir, "target_manifest.json")
+    params["normalized_compile_commands_path"] = os.path.join(
+        tmp_dir,
+        "compile_commands.normalized.json",
+    )
+    if params["project_kind"] == "executable":
+        excluded_raw = str(params.get("excluded_functions", "extra,run_test,run_tests") or "")
+        excluded = [item.strip() for item in excluded_raw.split(",") if item.strip() and item.strip() != "main"]
+        params["excluded_functions"] = ",".join(excluded)
     excluded_files = [file.strip() for file in config['ExcludeFiles']['files'].split(',')]
 
 

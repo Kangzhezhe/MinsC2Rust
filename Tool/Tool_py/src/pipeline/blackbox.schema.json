@@ -1,0 +1,1786 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ds-test.local/schemas/blackbox.schema.json",
+  "title": "C-to-Rust blackbox model output contracts",
+  "description": "Authoritative structural contracts for JSON written directly or indirectly by the blackbox CC-MINI stages. Cross-reference, filesystem, replay, and semantic-strength invariants remain deterministic Python checks.",
+  "$defs": {
+    "non_empty_string": {
+      "type": "string",
+      "minLength": 1
+    },
+    "string_array": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "non_empty_string_array": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/non_empty_string"
+      }
+    },
+    "string_map": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "generated_oracle_asset": {
+      "type": "object",
+      "description": "Immutable pipeline-owned generated oracle asset. Directory entries lock the complete deterministic tree; older manifests may omit kind and represent files.",
+      "required": [
+        "path",
+        "sha256",
+        "size"
+      ],
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/non_empty_string"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "file",
+            "directory"
+          ]
+        },
+        "sha256": {
+          "$ref": "#/$defs/non_empty_string"
+        },
+        "mode": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "file_count": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "const": "directory"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "file_count"
+            ]
+          },
+          "else": {
+            "required": [
+              "mode"
+            ]
+          }
+        }
+      ],
+      "additionalProperties": false
+    },
+    "oracle_suitability": {
+      "type": "object",
+      "description": "Assessment of whether one discovered script or candidate is a trustworthy functional oracle.",
+      "required": [
+        "verdict",
+        "reason"
+      ],
+      "properties": {
+        "script": {
+          "type": "string",
+          "description": "Candidate script path or name."
+        },
+        "candidate": {
+          "type": "string",
+          "description": "Candidate identifier when it is not represented by a script path."
+        },
+        "verdict": {
+          "type": "string",
+          "enum": [
+            "suitable",
+            "unsuitable",
+            "input_only",
+            "unreviewed_fallback"
+          ],
+          "description": "Canonical suitability decision. Put qualifications and conversion details in reason instead of inventing a new verdict."
+        },
+        "reason": {
+          "$ref": "#/$defs/non_empty_string",
+          "description": "Evidence-based explanation of the verdict."
+        }
+      },
+      "anyOf": [
+        {
+          "required": [
+            "script"
+          ]
+        },
+        {
+          "required": [
+            "candidate"
+          ]
+        }
+      ],
+      "additionalProperties": false
+    },
+    "coverage_assessment": {
+      "type": "object",
+      "description": "System-level assessment of whether the cases cover the required observable behavior.",
+      "required": [
+        "candidate_scripts_count",
+        "integration_coverage",
+        "covered_functional_areas",
+        "missing_functional_areas",
+        "supplemental_cases_added",
+        "reason"
+      ],
+      "properties": {
+        "candidate_scripts_count": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Number of candidate scripts considered."
+        },
+        "integration_coverage": {
+          "type": "string",
+          "enum": [
+            "sufficient",
+            "partial",
+            "insufficient",
+            "unknown",
+            "unreviewed_fallback"
+          ],
+          "description": "Overall required integration-test-point coverage."
+        },
+        "covered_functional_areas": {
+          "$ref": "#/$defs/string_array",
+          "description": "Observable functional areas covered by cases."
+        },
+        "missing_functional_areas": {
+          "$ref": "#/$defs/string_array",
+          "description": "Observable functional areas not covered."
+        },
+        "supplemental_cases_added": {
+          "$ref": "#/$defs/string_array",
+          "description": "Names or descriptions of cases added beyond reusable upstream tests."
+        },
+        "reason": {
+          "$ref": "#/$defs/non_empty_string",
+          "description": "Evidence-based coverage conclusion."
+        }
+      },
+      "additionalProperties": false
+    },
+    "test_point_coverage": {
+      "type": "object",
+      "description": "Coverage decision for one discovery test point.",
+      "required": [
+        "test_point_id",
+        "status",
+        "case_names",
+        "rationale"
+      ],
+      "properties": {
+        "test_point_id": {
+          "$ref": "#/$defs/non_empty_string",
+          "description": "Exact id from project_discovery.test_points."
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "covered",
+            "blocked",
+            "unverified"
+          ],
+          "description": "covered requires verified C evidence and linked cases; blocked and unverified must have no linked cases."
+        },
+        "case_names": {
+          "$ref": "#/$defs/string_array",
+          "description": "Case names that cover this point. Every linked case must include test_point_id in case.covers."
+        },
+        "rationale": {
+          "$ref": "#/$defs/non_empty_string",
+          "description": "How the linked cases and original-C evidence establish this status."
+        }
+      },
+      "additionalProperties": false
+    },
+    "plan_analysis": {
+      "type": "object",
+      "description": "Model-owned analysis used to justify the selected strategy and coverage.",
+      "required": [
+        "oracle_suitability",
+        "coverage_assessment"
+      ],
+      "properties": {
+        "oracle_suitability": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/oracle_suitability"
+          }
+        },
+        "coverage_assessment": {
+          "$ref": "#/$defs/coverage_assessment"
+        },
+        "selected_strategy_reason": {
+          "$ref": "#/$defs/non_empty_string",
+          "description": "Why the selected strategy is deterministic and appropriate."
+        },
+        "test_point_coverage": {
+          "type": "array",
+          "description": "Required for discovery-backed plans and must contain every required discovery point exactly once.",
+          "items": {
+            "$ref": "#/$defs/test_point_coverage"
+          }
+        },
+        "discovery_fingerprint": {
+          "type": "string",
+          "description": "Pipeline-owned discovery fingerprint; candidate values are overwritten.",
+          "readOnly": true
+        },
+        "normalization_warnings": {
+          "$ref": "#/$defs/string_array",
+          "description": "Pipeline-owned warnings about accepted legacy aliases.",
+          "readOnly": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "oracle_candidate": {
+      "type": "object",
+      "description": "Optional oracle request. Strategy-owned kind and trust_level are normalized by the pipeline.",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "none",
+            "agent_inferred",
+            "discovery_c_replay",
+            "generated_c_baseline",
+            "c_differential",
+            "upstream_tests",
+            "smoke_only"
+          ]
+        },
+        "trust_level": {
+          "type": "string",
+          "enum": [
+            "T0_unverified",
+            "T1_agent_inferred",
+            "T2_generated_c_validated",
+            "T3_c_differential",
+            "T4_upstream_trusted"
+          ],
+          "readOnly": true
+        },
+        "build_command": {
+          "type": "string",
+          "description": "For generated_c_baseline, deterministic C build command targeting {oracle_binary}."
+        },
+        "binary_path": {
+          "type": "string",
+          "description": "Pipeline-owned or normalized oracle binary path."
+        },
+        "timeout_seconds": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "fixture": {
+      "type": "object",
+      "description": "Copies an immutable input into the fresh case work_dir before execution.",
+      "required": [
+        "source",
+        "destination"
+      ],
+      "properties": {
+        "source": {
+          "$ref": "#/$defs/non_empty_string",
+          "description": "Source under project_root, source_root, or generated_oracles."
+        },
+        "destination": {
+          "$ref": "#/$defs/non_empty_string",
+          "description": "Relative path inside the case work_dir."
+        }
+      },
+      "additionalProperties": false
+    },
+    "pass_returncode": {
+      "type": "object",
+      "required": [
+        "type"
+      ],
+      "properties": {
+        "type": {
+          "const": "returncode"
+        },
+        "expected": {
+          "type": "integer",
+          "default": 0,
+          "description": "Expected process return code."
+        },
+        "expected_returncode": {
+          "type": "integer",
+          "description": "Legacy alias normalized to expected.",
+          "deprecated": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "pass_stdout_eq": {
+      "type": "object",
+      "required": [
+        "type"
+      ],
+      "properties": {
+        "type": {
+          "const": "stdout_eq"
+        },
+        "expected": {
+          "type": "string",
+          "description": "Exact stdout. Required except for differential cases."
+        },
+        "expected_returncode": {
+          "type": "integer",
+          "default": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "pass_stderr_eq": {
+      "type": "object",
+      "required": [
+        "type"
+      ],
+      "properties": {
+        "type": {
+          "const": "stderr_eq"
+        },
+        "expected": {
+          "type": "string",
+          "description": "Exact stderr. Required except for differential cases."
+        },
+        "expected_returncode": {
+          "type": "integer",
+          "default": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "process_output_expectation": {
+      "type": "object",
+      "required": [
+        "pattern"
+      ],
+      "properties": {
+        "pattern": {
+          "type": "string"
+        },
+        "is_regex": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "pass_process_eq": {
+      "type": "object",
+      "description": "Checks one process outcome as a unit without splitting return code and output across cases.",
+      "required": [
+        "type",
+        "expected_returncode",
+        "stdout",
+        "stderr"
+      ],
+      "properties": {
+        "type": {
+          "const": "process_eq"
+        },
+        "expected_returncode": {
+          "type": "integer"
+        },
+        "stdout": {
+          "$ref": "#/$defs/process_output_expectation"
+        },
+        "stderr": {
+          "$ref": "#/$defs/process_output_expectation"
+        }
+      },
+      "additionalProperties": false
+    },
+    "pass_stdout_contains_all": {
+      "type": "object",
+      "required": [
+        "type",
+        "contains"
+      ],
+      "properties": {
+        "type": {
+          "const": "stdout_contains_all"
+        },
+        "contains": {
+          "$ref": "#/$defs/non_empty_string_array",
+          "description": "Every string must occur in stdout."
+        },
+        "expected_returncode": {
+          "type": "integer",
+          "default": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "pass_stderr_contains_all": {
+      "type": "object",
+      "required": [
+        "type",
+        "contains"
+      ],
+      "properties": {
+        "type": {
+          "const": "stderr_contains_all"
+        },
+        "contains": {
+          "$ref": "#/$defs/non_empty_string_array",
+          "description": "Every string must occur in stderr."
+        },
+        "expected_returncode": {
+          "type": "integer",
+          "default": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "pass_artifact_contains_all": {
+      "type": "object",
+      "required": [
+        "type",
+        "actual",
+        "contains"
+      ],
+      "properties": {
+        "type": {
+          "const": "artifact_contains_all"
+        },
+        "actual": {
+          "$ref": "#/$defs/non_empty_string",
+          "description": "Text artifact path produced in the same case."
+        },
+        "contains": {
+          "$ref": "#/$defs/non_empty_string_array",
+          "description": "Every string must occur in the text artifact."
+        },
+        "expected_returncode": {
+          "type": "integer",
+          "default": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "pass_artifact_bytes_tolerance": {
+      "type": "object",
+      "required": [
+        "type",
+        "actual",
+        "expected"
+      ],
+      "properties": {
+        "type": {
+          "const": "artifact_bytes_tolerance"
+        },
+        "actual": {
+          "$ref": "#/$defs/non_empty_string",
+          "description": "Artifact produced by this case."
+        },
+        "expected": {
+          "$ref": "#/$defs/non_empty_string",
+          "description": "Independently established reference artifact."
+        },
+        "max_different_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_different_bytes_ratio": {
+          "type": "number",
+          "minimum": 0
+        },
+        "max_mean_abs_error": {
+          "type": "number",
+          "minimum": 0
+        },
+        "max_abs_error": {
+          "type": "number",
+          "minimum": 0
+        },
+        "threshold": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Legacy generic byte-difference threshold."
+        },
+        "expected_returncode": {
+          "type": "integer",
+          "default": 0
+        }
+      },
+      "anyOf": [
+        {
+          "required": [
+            "max_different_bytes"
+          ]
+        },
+        {
+          "required": [
+            "max_different_bytes_ratio"
+          ]
+        },
+        {
+          "required": [
+            "max_mean_abs_error"
+          ]
+        },
+        {
+          "required": [
+            "max_abs_error"
+          ]
+        },
+        {
+          "required": [
+            "threshold"
+          ]
+        }
+      ],
+      "additionalProperties": false
+    },
+    "artifact_property_values": {
+      "type": "object",
+      "properties": {
+        "magic_bytes": {
+          "type": "string"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sample_length": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "min_size": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_size": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "min_unique_bytes": {
+          "type": "integer",
+          "minimum": 2
+        },
+        "max_byte_frequency_ratio": {
+          "type": "number",
+          "minimum": 0,
+          "exclusiveMaximum": 1
+        },
+        "min_nonzero_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "min_nonzero_ratio": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1
+        },
+        "max_zero_byte_ratio": {
+          "type": "number",
+          "minimum": 0,
+          "exclusiveMaximum": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "pass_artifact_properties": {
+      "type": "object",
+      "required": [
+        "type",
+        "actual"
+      ],
+      "properties": {
+        "type": {
+          "const": "artifact_properties"
+        },
+        "actual": {
+          "$ref": "#/$defs/non_empty_string",
+          "description": "Artifact produced by this case."
+        },
+        "magic_bytes": {
+          "type": "string"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sample_length": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "min_size": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_size": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "min_unique_bytes": {
+          "type": "integer",
+          "minimum": 2
+        },
+        "max_byte_frequency_ratio": {
+          "type": "number",
+          "minimum": 0,
+          "exclusiveMaximum": 1
+        },
+        "min_nonzero_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "min_nonzero_ratio": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1
+        },
+        "max_zero_byte_ratio": {
+          "type": "number",
+          "minimum": 0,
+          "exclusiveMaximum": 1
+        },
+        "properties": {
+          "$ref": "#/$defs/artifact_property_values",
+          "description": "Optional nested form for artifact property checks."
+        },
+        "expected_returncode": {
+          "type": "integer",
+          "default": 0
+        }
+      },
+      "anyOf": [
+        {
+          "required": [
+            "min_unique_bytes"
+          ]
+        },
+        {
+          "required": [
+            "max_byte_frequency_ratio"
+          ]
+        },
+        {
+          "required": [
+            "min_nonzero_bytes"
+          ]
+        },
+        {
+          "required": [
+            "min_nonzero_ratio"
+          ]
+        },
+        {
+          "required": [
+            "max_zero_byte_ratio"
+          ]
+        },
+        {
+          "properties": {
+            "properties": {
+              "anyOf": [
+                {
+                  "required": [
+                    "min_unique_bytes"
+                  ]
+                },
+                {
+                  "required": [
+                    "max_byte_frequency_ratio"
+                  ]
+                },
+                {
+                  "required": [
+                    "min_nonzero_bytes"
+                  ]
+                },
+                {
+                  "required": [
+                    "min_nonzero_ratio"
+                  ]
+                },
+                {
+                  "required": [
+                    "max_zero_byte_ratio"
+                  ]
+                }
+              ]
+            }
+          },
+          "required": [
+            "properties"
+          ]
+        }
+      ],
+      "additionalProperties": false
+    },
+    "pass_script": {
+      "type": "object",
+      "required": [
+        "type",
+        "script",
+        "report"
+      ],
+      "properties": {
+        "type": {
+          "const": "script"
+        },
+        "script": {
+          "$ref": "#/$defs/non_empty_string",
+          "description": "Script path. Generated scripts must be under generated_oracles."
+        },
+        "report": {
+          "$ref": "#/$defs/non_empty_string",
+          "description": "Path where the script writes script_assertion_report JSON."
+        },
+        "script_body": {
+          "type": "string",
+          "description": "Inline script source used only for a work_dir-relative script."
+        },
+        "script_content": {
+          "type": "string",
+          "description": "Legacy alias for script_body."
+        },
+        "expected_returncode": {
+          "type": "integer",
+          "default": 0
+        },
+        "timeout_seconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "interpreter": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "bash",
+            "python3"
+          ]
+        },
+        "oracle_baseline": {
+          "$ref": "#/$defs/non_empty_string",
+          "description": "Pipeline-owned immutable original-C assertion baseline for a promoted discovery harness.",
+          "readOnly": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "pass_rule": {
+      "description": "Exactly one deterministic pass rule selected by pass.type.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/pass_returncode"
+        },
+        {
+          "$ref": "#/$defs/pass_stdout_eq"
+        },
+        {
+          "$ref": "#/$defs/pass_stderr_eq"
+        },
+        {
+          "$ref": "#/$defs/pass_process_eq"
+        },
+        {
+          "$ref": "#/$defs/pass_stdout_contains_all"
+        },
+        {
+          "$ref": "#/$defs/pass_stderr_contains_all"
+        },
+        {
+          "$ref": "#/$defs/pass_artifact_contains_all"
+        },
+        {
+          "$ref": "#/$defs/pass_artifact_bytes_tolerance"
+        },
+        {
+          "$ref": "#/$defs/pass_artifact_properties"
+        },
+        {
+          "$ref": "#/$defs/pass_script"
+        }
+      ]
+    },
+    "case_candidate": {
+      "type": "object",
+      "description": "One independently executed acceptance case. Pipeline defaults command={rust_binary}, kind=command, cwd={work_dir}, and timeout_seconds=120.",
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/non_empty_string",
+          "description": "Unique stable case name."
+        },
+        "description": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "command",
+            "script",
+            "differential",
+            "inline"
+          ],
+          "description": "inline is a deprecated alias normalized to command."
+        },
+        "command": {
+          "type": "string",
+          "description": "Executable or shell command. Prefer {rust_binary} plus args."
+        },
+        "rust_command": {
+          "type": "string",
+          "description": "Legacy alias for command.",
+          "deprecated": true
+        },
+        "oracle_command": {
+          "type": "string",
+          "description": "Required for differential execution and normally derived by the pipeline."
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "timeout_seconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "timeout": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Legacy alias normalized to timeout_seconds.",
+          "deprecated": true
+        },
+        "args": {
+          "$ref": "#/$defs/string_array",
+          "description": "One exact argv vector passed to a direct Rust invocation with shell disabled."
+        },
+        "stdin": {
+          "type": "string",
+          "description": "Exact standard input supplied to the command. Omit to attach /dev/null."
+        },
+        "oracle_args": {
+          "$ref": "#/$defs/string_array",
+          "description": "Differential oracle argv; requires args."
+        },
+        "rust_args": {
+          "$ref": "#/$defs/string_array",
+          "description": "One argv vector used by a harness that invokes BLACKBOX_RUST_BINARY. Template values such as {work_dir} are rendered before exact matching. Use rust_arg_sets instead when one harness performs multiple invocations."
+        },
+        "rust_arg_sets": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/string_array"
+          },
+          "description": "All argv vectors used when one harness invokes the target multiple times. Templates are rendered before matching. Immutable discovery-verified harnesses may recreate a direct child of the platform temporary directory; the pipeline preserves each observed path suffix and same-root relationships while allowing that per-run directory name to change. Use rust_args for a single invocation and do not provide both fields."
+        },
+        "fixtures": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/fixture"
+          }
+        },
+        "omit_required_assets": {
+          "$ref": "#/$defs/string_array",
+          "description": "Discovery required assets intentionally omitted by a negative test."
+        },
+        "run_target_id": {
+          "$ref": "#/$defs/non_empty_string",
+          "description": "Exact discovery run target id for cases that execute Rust."
+        },
+        "capability_profile": {
+          "type": "string",
+          "enum": [
+            "loopback",
+            "network_namespace"
+          ]
+        },
+        "semantic_subject": {
+          "type": "string",
+          "enum": [
+            "process",
+            "stdout",
+            "stderr",
+            "artifact",
+            "service"
+          ],
+          "description": "Explicit observable subject of this case. Use artifact only when the case produces a file whose content is semantically checked; do not infer this from prose."
+        },
+        "interaction_contract": {
+          "type": "object",
+          "description": "For service targets, an exact copy of the discovery interaction contract."
+        },
+        "covers": {
+          "$ref": "#/$defs/string_array",
+          "description": "Discovery test point ids covered by this case."
+        },
+        "pass": {
+          "$ref": "#/$defs/pass_rule"
+        },
+        "oracle_rationale": {
+          "type": "string",
+          "description": "Origin and semantic suitability of the expected result."
+        }
+      },
+      "dependentRequired": {
+        "oracle_args": [
+          "args"
+        ]
+      },
+      "additionalProperties": false
+    },
+    "acceptance_plan_candidate": {
+      "type": "object",
+      "title": "CC-MINI acceptance plan candidate",
+      "description": "Model-owned semantic portion of a blackbox plan. Fields marked readOnly are accepted for compatibility but overwritten by materialization.",
+      "required": [
+        "strategy",
+        "cases"
+      ],
+      "properties": {
+        "strategy": {
+          "type": "string",
+          "enum": [
+            "existing_scripts",
+            "differential",
+            "smoke_only",
+            "inline"
+          ],
+          "description": "Plan execution/oracle strategy."
+        },
+        "plan_analysis": {
+          "$ref": "#/$defs/plan_analysis"
+        },
+        "oracle": {
+          "$ref": "#/$defs/oracle_candidate"
+        },
+        "cases": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/case_candidate"
+          }
+        },
+        "schema_version": {
+          "const": 1,
+          "readOnly": true
+        },
+        "project_kind": {
+          "const": "executable",
+          "readOnly": true
+        },
+        "status": {
+          "const": "draft",
+          "readOnly": true
+        },
+        "project_root": {
+          "type": "string",
+          "readOnly": true
+        },
+        "source_root": {
+          "type": "string",
+          "readOnly": true
+        },
+        "rust_project_root": {
+          "type": "string",
+          "readOnly": true
+        },
+        "rust_binary": {
+          "type": "object",
+          "readOnly": true
+        },
+        "acceptance_policy": {
+          "type": "object",
+          "readOnly": true
+        },
+        "constraints": {
+          "type": "object",
+          "readOnly": true
+        },
+        "project_discovery": {
+          "type": "object",
+          "readOnly": true
+        },
+        "generated_oracle_assets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/generated_oracle_asset"
+          },
+          "readOnly": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "interaction_contract": {
+      "type": "object",
+      "description": "Observed interaction contract for a service or long-running target.",
+      "required": [
+        "transport",
+        "observed_sequence",
+        "client_input_before_first_output",
+        "evidence"
+      ],
+      "properties": {
+        "transport": {
+          "$ref": "#/$defs/non_empty_string",
+          "description": "Open transport name observed from the C project, for example stdio, file, tcp, udp, unix_socket, or a project-specific protocol. This is not a closed discriminator."
+        },
+        "observed_sequence": {
+          "$ref": "#/$defs/non_empty_string_array"
+        },
+        "client_input_before_first_output": {
+          "type": "boolean"
+        },
+        "evidence": {
+          "$ref": "#/$defs/non_empty_string_array"
+        }
+      },
+      "additionalProperties": false
+    },
+    "discovery_build_target": {
+      "type": "object",
+      "description": "One replayable original-C build step. Each declared artifact is a postcondition of this exact argv command and is checked before the next build target runs.",
+      "required": [
+        "id",
+        "argv"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/non_empty_string"
+        },
+        "argv": {
+          "$ref": "#/$defs/non_empty_string_array"
+        },
+        "cwd": {
+          "type": "string",
+          "default": "."
+        },
+        "artifacts": {
+          "$ref": "#/$defs/string_array",
+          "description": "Paths that must exist immediately after this build target succeeds. Do not assign a final artifact to an earlier configure or generate step that does not create it."
+        },
+        "env": {
+          "$ref": "#/$defs/string_map"
+        },
+        "timeout_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 600
+        },
+        "evidence": {
+          "$ref": "#/$defs/string_array"
+        }
+      },
+      "additionalProperties": false
+    },
+    "discovery_run_target": {
+      "type": "object",
+      "description": "Verified way to invoke one original-C program boundary.",
+      "required": [
+        "id",
+        "argv"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/non_empty_string"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "command",
+            "service",
+            "library",
+            "interactive"
+          ]
+        },
+        "argv": {
+          "$ref": "#/$defs/non_empty_string_array"
+        },
+        "entry_source": {
+          "$ref": "#/$defs/non_empty_string",
+          "description": "Translated source bucket whose main function owns this executable boundary. When the pipeline supplies an acceptance entry source, every returned run target must use that exact value."
+        },
+        "cwd": {
+          "type": "string",
+          "default": "."
+        },
+        "lifecycle": {
+          "type": "string",
+          "enum": [
+            "short_lived",
+            "long_running",
+            "api",
+            "one_shot"
+          ]
+        },
+        "required_assets": {
+          "$ref": "#/$defs/string_array",
+          "description": "Runtime input files or directories, expressed relative to run_target.cwd exactly as the program opens them. A Rust case stages each path via fixture.destination. Never include argv[0] or the tested executable. A build artifact that is also runtime input remains listed here."
+        },
+        "expected_returncodes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "integer"
+          },
+          "default": [
+            0
+          ],
+          "description": "Exit codes expected from the target executable itself; this is separate from the verification harness exit code."
+        },
+        "interaction_contract": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/interaction_contract"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Required and non-null for service or long_running targets; otherwise omit or use null."
+        },
+        "evidence": {
+          "$ref": "#/$defs/string_array"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "anyOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "const": "service"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "properties": {
+                  "lifecycle": {
+                    "const": "long_running"
+                  }
+                },
+                "required": [
+                  "lifecycle"
+                ]
+              }
+            ]
+          },
+          "then": {
+            "required": [
+              "interaction_contract"
+            ]
+          }
+        }
+      ],
+      "additionalProperties": false
+    },
+    "discovery_test_point": {
+      "type": "object",
+      "description": "One independently observable behavior to verify on C and later cover on Rust.",
+      "required": [
+        "id",
+        "description",
+        "priority",
+        "evidence"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/non_empty_string"
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "core",
+            "input",
+            "output",
+            "error",
+            "boundary",
+            "lifecycle"
+          ]
+        },
+        "description": {
+          "$ref": "#/$defs/non_empty_string"
+        },
+        "priority": {
+          "type": "string",
+          "enum": [
+            "required",
+            "recommended"
+          ]
+        },
+        "evidence": {
+          "$ref": "#/$defs/non_empty_string_array"
+        },
+        "function_refs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/non_empty_string"
+          },
+          "uniqueItems": true,
+          "description": "Optional stable function identities such as fnref:source#name. Include only when source evidence identifies the function reliably; this field is not required."
+        },
+        "verified_on_c": {
+          "type": "boolean",
+          "readOnly": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "discovery_verification_command": {
+      "type": "object",
+      "description": "Deterministic shell-free command replayed by the pipeline in a clean original-C copy.",
+      "required": [
+        "id",
+        "assertion_kind",
+        "argv",
+        "test_point_ids"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/non_empty_string"
+        },
+        "purpose": {
+          "$ref": "#/$defs/non_empty_string"
+        },
+        "evidence": {
+          "$ref": "#/$defs/string_array",
+          "description": "Optional source locations or project evidence that explain why this verification command exists. This metadata does not affect replay semantics."
+        },
+        "assertion_kind": {
+          "type": "string",
+          "description": "How this argv command proves its linked test points. For self_check, argv must execute the harness that writes BLACKBOX_REPORT_JSON; a command that only compiles the harness is build_only and cannot be a self_check.",
+          "enum": [
+            "build_only",
+            "existing_test",
+            "self_check",
+            "differential",
+            "returncode_semantics"
+          ]
+        },
+        "argv": {
+          "$ref": "#/$defs/non_empty_string_array",
+          "description": "The exact command executed by replay. For self_check this must run, not merely compile, the report-producing harness."
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "env": {
+          "$ref": "#/$defs/string_map"
+        },
+        "timeout_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 600
+        },
+        "repeat": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3
+        },
+        "expected_returncodes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "integer"
+          }
+        },
+        "test_point_ids": {
+          "$ref": "#/$defs/string_array"
+        },
+        "run_target_id": {
+          "$ref": "#/$defs/non_empty_string",
+          "description": "Optional discovery run target exercised by this command. Generated harnesses that launch the target should use BLACKBOX_TARGET_ARGV_JSON and BLACKBOX_TARGET_CWD instead of hardcoding or rediscovering its executable."
+        },
+        "replay": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "discovery_existing_test": {
+      "type": "object",
+      "description": "Extensible evidence record describing an existing test, example, or fixture and its observed oracle.",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "paths": {
+          "$ref": "#/$defs/string_array"
+        },
+        "description": {
+          "type": "string"
+        },
+        "assertion_kind": {
+          "type": "string",
+          "description": "Open descriptive label copied from existing project evidence. Unlike verification_commands.assertion_kind, this field is not used as a runtime discriminator."
+        },
+        "test_point_ids": {
+          "$ref": "#/$defs/string_array"
+        },
+        "evidence": {
+          "$ref": "#/$defs/string_array"
+        }
+      },
+      "additionalProperties": true
+    },
+    "discovery_capability": {
+      "type": "object",
+      "description": "Runtime or host capability needed to build, run, or probe the original C project.",
+      "required": [
+        "kind",
+        "required",
+        "evidence"
+      ],
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/non_empty_string",
+          "description": "Open capability name discovered from the project or host. Execution capability_profile remains the separate closed enum."
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "evidence": {
+          "$ref": "#/$defs/string_array"
+        }
+      },
+      "additionalProperties": true
+    },
+    "discovery_dependency": {
+      "type": "object",
+      "description": "Extensible record of a dependency check or permitted installation; installation commands never belong in verification_commands.",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "package": {
+          "type": "string"
+        },
+        "command": {
+          "type": "string"
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "installed": {
+          "type": "boolean"
+        },
+        "status": {
+          "type": "string",
+          "description": "Open dependency-state description recorded as evidence; it is not used as a control-flow discriminator."
+        },
+        "result": {
+          "type": "string"
+        },
+        "purpose": {
+          "type": "string"
+        },
+        "notes": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": true
+    },
+    "discovery_blocker": {
+      "type": "object",
+      "description": "Environment limitation that prevents meaningful original-C verification.",
+      "required": [
+        "reason"
+      ],
+      "properties": {
+        "reason": {
+          "$ref": "#/$defs/non_empty_string"
+        },
+        "capability": {
+          "type": "string"
+        },
+        "evidence": {
+          "$ref": "#/$defs/string_array"
+        },
+        "caller_action": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": true
+    },
+    "project_discovery_candidate": {
+      "type": "object",
+      "title": "CC-MINI original-C project discovery",
+      "description": "Complete structural contract for discovery.json before pipeline replay evidence is attached.",
+      "required": [
+        "status",
+        "project_kinds",
+        "analysis",
+        "test_points",
+        "verification_commands"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "complete",
+            "partial",
+            "blocked"
+          ]
+        },
+        "project_kinds": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "command",
+              "library",
+              "service",
+              "interactive",
+              "compiler",
+              "mixed",
+              "unknown"
+            ]
+          }
+        },
+        "analysis": {
+          "$ref": "#/$defs/non_empty_string",
+          "description": "Project purpose, observable boundaries, lifecycle, and how it can be tested."
+        },
+        "build_targets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/discovery_build_target"
+          }
+        },
+        "run_targets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/discovery_run_target"
+          }
+        },
+        "existing_tests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/discovery_existing_test"
+          }
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/discovery_capability"
+          }
+        },
+        "dependencies": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/discovery_dependency"
+          }
+        },
+        "test_points": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/discovery_test_point"
+          }
+        },
+        "verification_commands": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/discovery_verification_command"
+          }
+        },
+        "blockers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/discovery_blocker"
+          }
+        },
+        "inventory_fingerprint": {
+          "type": "string",
+          "readOnly": true,
+          "description": "Pipeline-owned inventory fingerprint."
+        },
+        "verification_results": {
+          "type": "array",
+          "readOnly": true,
+          "description": "Pipeline-owned command replay evidence."
+        },
+        "pipeline_contract_version": {
+          "type": "integer",
+          "readOnly": true,
+          "description": "Pipeline-owned cache compatibility version; model output may omit it."
+        },
+        "acceptance_entry_source": {
+          "$ref": "#/$defs/non_empty_string",
+          "readOnly": true,
+          "description": "Pipeline-owned translated source bucket selected as the single Rust executable entrypoint."
+        },
+        "target_manifest": {
+          "type": "object",
+          "readOnly": true,
+          "description": "Pipeline-owned compact view of the structured compile target selected before translation.",
+          "required": [
+            "schema_version",
+            "status",
+            "target",
+            "selection_method",
+            "artifact",
+            "compile_database_path",
+            "compile_database_sha256",
+            "source_root",
+            "source_files",
+            "compile_entry_count",
+            "build_metadata"
+          ],
+          "properties": {
+            "schema_version": {
+              "const": 1
+            },
+            "status": {
+              "type": "string"
+            },
+            "target": {
+              "type": "string"
+            },
+            "selection_method": {
+              "type": "string"
+            },
+            "artifact": {
+              "type": "string"
+            },
+            "compile_database_path": {
+              "type": "string"
+            },
+            "compile_database_sha256": {
+              "type": "string"
+            },
+            "source_root": {
+              "type": "string"
+            },
+            "source_files": {
+              "$ref": "#/$defs/string_array"
+            },
+            "compile_entry_count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "build_metadata": {
+              "type": "object",
+              "required": [
+                "kind",
+                "sha256"
+              ],
+              "properties": {
+                "kind": {
+                  "type": "string"
+                },
+                "sha256": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
+        "acceptance_evidence": {
+          "type": "object",
+          "readOnly": true,
+          "description": "Pipeline-owned host acceptance evidence. Benchmark adapters may provide it; models never author or modify it."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "blocked"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "blockers": {
+                "minItems": 1
+              }
+            }
+          }
+        }
+      ],
+      "additionalProperties": false
+    },
+    "script_content_assertion_type": {
+      "type": "string",
+      "description": "Exact script assertion types that count as content-level semantic evidence.",
+      "enum": [
+        "contains",
+        "contains_all",
+        "stdout_contains",
+        "stdout_contains_all",
+        "stderr_contains",
+        "stderr_contains_all",
+        "artifact_contains",
+        "artifact_contains_all",
+        "regex",
+        "regex_match",
+        "artifact_properties",
+        "artifact_bytes_tolerance",
+        "json_eq",
+        "json_tolerance",
+        "json_contains"
+      ]
+    },
+    "script_non_content_assertion_type": {
+      "type": "string",
+      "description": "Supported structural script assertions. These do not satisfy the content-level evidence requirement by themselves.",
+      "enum": [
+        "returncode"
+      ]
+    },
+    "script_assertion_type": {
+      "description": "Supported script assertion discriminator. Use one of these exact values; aliases are not accepted.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/script_content_assertion_type"
+        },
+        {
+          "$ref": "#/$defs/script_non_content_assertion_type"
+        }
+      ]
+    },
+    "script_assertion": {
+      "type": "object",
+      "description": "One deterministic assertion produced by a script oracle. json_eq is the default type.",
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/non_empty_string"
+        },
+        "type": {
+          "$ref": "#/$defs/script_assertion_type",
+          "description": "Optional assertion kind. Omit for exact JSON equality."
+        },
+        "target": {
+          "type": "string",
+          "description": "Free diagnostic label or artifact path describing what was checked. Assertion classification is determined only by type."
+        },
+        "ok": {
+          "type": "boolean",
+          "description": "Optional diagnostic only; the host recomputes the result."
+        },
+        "test_point_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/non_empty_string"
+          },
+          "uniqueItems": true
+        },
+        "expected": {
+          "description": "Expected value used by the pipeline to recompute the assertion. artifact_properties may combine exact structural fields with content thresholds such as min_unique_bytes, max_byte_frequency_ratio, or max_mean_abs_error."
+        },
+        "actual": {
+          "description": "Observed value, not a restatement of expected. For artifact content thresholds, provide the corresponding measured metric such as unique_bytes, byte_frequency_ratio, or mean_abs_error."
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": true
+    },
+    "script_assertion_report": {
+      "type": "object",
+      "title": "Script oracle assertion report",
+      "description": "JSON written to BLACKBOX_REPORT_JSON by a generated script oracle.",
+      "required": [
+        "assertions"
+      ],
+      "properties": {
+        "status": {
+          "type": "string",
+          "description": "Optional diagnostic only; the host derives pass/fail from assertions.",
+          "enum": [
+            "pass",
+            "fail"
+          ]
+        },
+        "assertions": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/script_assertion"
+          },
+          "contains": {
+            "type": "object",
+            "anyOf": [
+              {
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "$ref": "#/$defs/script_content_assertion_type"
+                  }
+                }
+              },
+              {
+                "required": [
+                  "expected",
+                  "actual"
+                ],
+                "not": {
+                  "required": [
+                    "type"
+                  ]
+                }
+              }
+            ]
+          },
+          "minContains": 1
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

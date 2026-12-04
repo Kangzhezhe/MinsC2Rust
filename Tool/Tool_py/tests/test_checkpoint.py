@@ -3,6 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 SRC_ROOT = Path(__file__).resolve().parents[1] / "src"
@@ -13,6 +14,122 @@ from pipeline.stats import PipelineStats
 
 
 class CheckpointCompatibilityTest(unittest.TestCase):
+    def test_save_checkpoint_does_not_truncate_previous_json_on_write_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir = Path(tmp)
+            previous = {"source": {"func": "pub fn func() {}\n"}}
+            save_checkpoint(previous, {}, {}, output_dir)
+
+            with patch(
+                "pipeline.checkpoint.os.replace",
+                side_effect=OSError("simulated interrupted write"),
+            ):
+                with self.assertRaises(OSError):
+                    save_checkpoint({"replacement": {}}, {}, {}, output_dir)
+
+            self.assertEqual(
+                json.loads((output_dir / "results.json").read_text(encoding="utf-8")),
+                previous,
+            )
+
+    def test_save_checkpoint_skips_atomic_replace_for_unchanged_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir = Path(tmp)
+            results = {"source": {"func": "pub fn func() {}\n"}}
+            save_checkpoint(
+                results,
+                {},
+                {},
+                output_dir,
+                module_sources={"source": "pub fn func() {}\n"},
+                module_revision={"revision": 1, "verified": True},
+            )
+
+            with patch("pipeline.checkpoint.os.replace") as replace:
+                save_checkpoint(
+                    results,
+                    {},
+                    {},
+                    output_dir,
+                    module_sources={"source": "pub fn func() {}\n"},
+                    module_revision={"revision": 1, "verified": True},
+                )
+
+            replace.assert_not_called()
+
+    def test_load_tolerates_empty_results_when_authoritative_modules_exist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir = Path(tmp)
+            state_dir = output_dir / "state"
+            modules_dir = state_dir / "module_sources"
+            modules_dir.mkdir(parents=True)
+            (output_dir / "results.json").write_text("", encoding="utf-8")
+            (modules_dir / "main.rs").write_text(
+                "pub fn main() {}\n",
+                encoding="utf-8",
+            )
+            (state_dir / "module_revisions.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "sources": {"main": "main.rs"},
+                        "revision": {
+                            "revision": 1,
+                            "verified": True,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            loaded = load_checkpoint(output_dir)
+
+            self.assertEqual(dict(loaded.results), {})
+            self.assertEqual(loaded.module_sources, {"main": "pub fn main() {}\n"})
+            self.assertTrue(loaded.load_warnings)
+            self.assertIn("results.json", loaded.load_warnings[0])
+
+    def test_checkpoint_roundtrip_persists_authoritative_module_sources_separately(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            results = {"raytrace": {"main": "pub fn main() {}\n"}}
+            module_sources = {
+                "raytrace": "pub struct Material { pub id: u32 }\n\npub fn main() {}\n",
+            }
+
+            save_checkpoint(
+                results,
+                {},
+                {},
+                tmp,
+                module_sources=module_sources,
+                module_revision={"revision": 1, "verified": False},
+                cargo_manifest_sections={
+                    "dependencies": {"serde": {"version": "1", "features": ["derive"]}},
+                    "features": {"default": ["serde/derive"]},
+                },
+                executable_entrypoint={
+                    "schema_version": 1,
+                    "entry_source": "raytrace",
+                    "wrapper_source": "fn main() {}\n",
+                },
+            )
+
+            loaded = load_checkpoint(tmp)
+
+            self.assertEqual(dict(loaded.results), results)
+            self.assertEqual(loaded.module_sources, module_sources)
+            self.assertEqual(loaded.module_revision["revision"], 1)
+            self.assertFalse(loaded.module_revision["verified"])
+            self.assertEqual(
+                loaded.cargo_manifest_sections["features"],
+                {"default": ["serde/derive"]},
+            )
+            self.assertEqual(loaded.executable_entrypoint["entry_source"], "raytrace")
+            persisted_results = json.loads(
+                (Path(tmp) / "results.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(persisted_results, results)
+
     def test_loads_legacy_arraylist_checkpoint_fixture(self):
         fixture_dir = Path(__file__).resolve().parent / "fixtures" / "legacy_arraylist_checkpoint"
 
@@ -54,6 +171,7 @@ class CheckpointCompatibilityTest(unittest.TestCase):
             self.assertEqual(dict(state.source_runtime_pass_cache), {})
             self.assertEqual(dict(state.repair_records), {})
             self.assertEqual(state.dependency_overrides, {})
+            self.assertEqual(state.executable_entrypoint, {})
             self.assertEqual(state.stats.to_checkpoint_dict(), {
                 "total_retry_count": 0,
                 "total_regenerate_count": 0,
@@ -170,6 +288,8 @@ class CheckpointCompatibilityTest(unittest.TestCase):
                 "source_runtime_status.json",
                 "source_runtime_pass_cache.json",
                 "repair_records.json",
+                "retired_functions.json",
+                "executable_entrypoint.json",
             }
             self.assertEqual(
                 {path.name for path in (output_dir / "state").iterdir()},
@@ -194,6 +314,7 @@ class CheckpointCompatibilityTest(unittest.TestCase):
             self.assertEqual(json.loads((output_dir / "state" / "source_runtime_status.json").read_text(encoding="utf-8")), {})
             self.assertEqual(json.loads((output_dir / "state" / "source_runtime_pass_cache.json").read_text(encoding="utf-8")), {})
             self.assertEqual(json.loads((output_dir / "state" / "repair_records.json").read_text(encoding="utf-8")), {})
+            self.assertEqual(json.loads((output_dir / "state" / "retired_functions.json").read_text(encoding="utf-8")), {})
 
     def test_save_checkpoint_removes_error_records_for_valid_results(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -285,6 +406,25 @@ class CheckpointCompatibilityTest(unittest.TestCase):
                 "sha256:abc",
             )
             self.assertEqual(state.repair_records["src_a"][0]["backfill_status"], "merged")
+
+
+    def test_checkpoint_roundtrips_retired_function_registry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            retired = {
+                "fnref:memory#release": {
+                    "owner": "memory",
+                    "name": "release",
+                    "status": "retired_pending",
+                    "signature": "pub fn release(state: &mut State)",
+                    "reason": "State owns its resources.",
+                    "caller_action": "Remove the call.",
+                }
+            }
+
+            save_checkpoint({}, {}, {}, tmp, retired_functions=retired)
+            loaded = load_checkpoint(tmp)
+
+            self.assertEqual(loaded.retired_functions, retired)
 
 
 if __name__ == "__main__":

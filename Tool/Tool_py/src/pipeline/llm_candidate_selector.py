@@ -6,9 +6,16 @@ module keeps that policy independent from `TranslationPipeline`: callers inject
 the LLM boundary, archive merge/render operations, verifier, and scoring rules.
 """
 
+import copy
+
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from utils import normalize_rust_module_name, remove_markdown_code_block
+from pipeline.module_repair import ModuleRepairContext
+from pipeline.structured_translation import (
+    StructuredTranslationContext,
+    StructuredTranslationProtocol,
+)
 
 
 class LlmCandidateSelector:
@@ -34,6 +41,7 @@ class LlmCandidateSelector:
         temperature_step: float,
         max_temperature: float,
         hard_reject_c_pointers: bool,
+        manifest_sections_resolver=None,
     ):
         self._call_llm_logged = call_llm_logged
         self._apply_response_to_archive = apply_response_to_archive
@@ -47,6 +55,7 @@ class LlmCandidateSelector:
         self._temperature_step = float(temperature_step)
         self._max_temperature = float(max_temperature)
         self._hard_reject_c_pointers = bool(hard_reject_c_pointers)
+        self._manifest_sections_resolver = manifest_sections_resolver
 
     def select(
         self,
@@ -65,6 +74,8 @@ class LlmCandidateSelector:
         remaining_verify_budget: int,
         stage: str,
         allowed_function_names: Optional[Set[str]] = None,
+        module_repair_context: Optional[ModuleRepairContext] = None,
+        structured_context: Optional[StructuredTranslationContext] = None,
     ) -> Tuple[str, str, int]:
         """Return `(response, chat_id, verify_invocations_used)` for the best candidate."""
         enforce_forbidden_tokens = self._hard_reject_c_pointers and str(stage).lower() in {"initial", "regen"}
@@ -134,7 +145,46 @@ class LlmCandidateSelector:
                 continue
 
             clean_response = remove_markdown_code_block(response)
-            style_penalty, style_reason = self._score_rust_style_penalty(clean_response)
+            style_input = clean_response
+            parsed_structured = None
+            if structured_context is not None:
+                parsed_structured = StructuredTranslationProtocol().parse_response(
+                    clean_response,
+                    structured_context,
+                )
+                if parsed_structured.is_structured and not parsed_structured.error:
+                    style_input = "\n".join(
+                        change.code for change in parsed_structured.changes
+                    )
+            style_penalty, style_reason = self._score_rust_style_penalty(style_input)
+            if (
+                parsed_structured is not None
+                and parsed_structured.is_structured
+                and not parsed_structured.error
+                and parsed_structured.changes
+                and all(
+                    change.action == "expand"
+                    for change in parsed_structured.changes
+                )
+            ):
+                # Expansion is a valid control response, not an archive
+                # candidate. Prefer any compiling code candidate, but retain
+                # expansion over malformed or unverifiable candidates.
+                score = 100000
+                best_response, best_chat_id, best_score = self._keep_if_better(
+                    score,
+                    best_score,
+                    response,
+                    chat_id,
+                    best_response,
+                    best_chat_id,
+                )
+                self._info(
+                    f"[CANDIDATE-SCORE] {test_source_name}:{func_name} "
+                    f"cand={idx}/{candidate_count} chat_id={chat_id} "
+                    f"temp={temperature:.2f} score={score} scope-expand"
+                )
+                continue
             if enforce_forbidden_tokens:
                 forbidden_hits = self._find_forbidden_c_pointer_tokens(clean_response)
                 if forbidden_hits:
@@ -162,6 +212,8 @@ class LlmCandidateSelector:
                 base_archive,
                 allowed_function_names=allowed_function_names,
                 enforce_forbidden_tokens=enforce_forbidden_tokens,
+                module_repair_context=module_repair_context,
+                structured_context=structured_context,
             )
             if merge_error:
                 score = 700000 + style_penalty
@@ -196,7 +248,8 @@ class LlmCandidateSelector:
                 continue
 
             module_sources, _ = self._build_module_sources(candidate_results, verify_include_files)
-            verify_result = self._verifier.verify_modules(
+            verify_result = self._verify_candidate_modules(
+                candidate_results,
                 module_sources=module_sources,
                 crate_name=f"verify_{normalize_rust_module_name(test_source_name)}_cand_{idx}",
             )
@@ -224,6 +277,34 @@ class LlmCandidateSelector:
             f"picked_score={best_score} verify_used={used_verify}/{max(0, remaining_verify_budget)}"
         )
         return best_response, best_chat_id, used_verify
+
+    def _verify_candidate_modules(
+        self,
+        candidate_archive: Dict[str, Dict[str, str]],
+        *,
+        module_sources: Dict[str, str],
+        crate_name: str,
+    ):
+        resolver = self._manifest_sections_resolver
+        manifest_sections = resolver(candidate_archive) if callable(resolver) else None
+        manifest_applied = manifest_sections is not None and hasattr(
+            self._verifier,
+            "manifest_sections",
+        )
+        previous_manifest_sections = None
+        if manifest_applied:
+            previous_manifest_sections = copy.deepcopy(
+                self._verifier.manifest_sections
+            )
+            self._verifier.manifest_sections = copy.deepcopy(manifest_sections)
+        try:
+            return self._verifier.verify_modules(
+                module_sources=module_sources,
+                crate_name=crate_name,
+            )
+        finally:
+            if manifest_applied:
+                self._verifier.manifest_sections = previous_manifest_sections
 
     @staticmethod
     def _keep_if_better(

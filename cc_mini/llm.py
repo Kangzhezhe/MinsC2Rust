@@ -129,6 +129,7 @@ class LLMClient:
         self._thinking = thinking or LLMThinkingConfig()
         self._fallback_config = fallback if fallback and fallback.enabled else None
         self._fallback_client = None
+        self._unsupported_required_tool_choice: set[tuple[str, str, bool]] = set()
         self._status_events: list[str] = []
         self._llm_log_file = Path(os.getenv(_LOG_FILE_ENV, _DEFAULT_LOG_FILE)).expanduser()
         self._llm_raw_log_file = Path(os.getenv(_RAW_LOG_FILE_ENV, _DEFAULT_RAW_LOG_FILE)).expanduser()
@@ -522,6 +523,12 @@ class LLMClient:
         self._append_raw_transcript("INPUT", self._render_request_text(system, messages))
 
         if self.provider == _OPENAI_PROVIDER:
+            tool_choice = self._required_tool_choice(
+                base_url=self._base_url,
+                model=model,
+                tools=tools,
+                thinking=self._thinking,
+            )
             return _OpenAIStream(
                 client=self._client,
                 model=model,
@@ -533,6 +540,13 @@ class LLMClient:
                 openai_extra_body=primary_extra_body,
                 thinking=self._thinking,
                 base_url=self._base_url,
+                allow_required_tool_choice=tool_choice == "required",
+                required_tool_choice_rejected=lambda error: self._mark_required_tool_choice_unsupported(
+                    base_url=self._base_url,
+                    model=model,
+                    thinking=self._thinking,
+                    error=error,
+                ),
                 response_logger=self._append_llm_log,
                 raw_logger=self._append_raw_transcript,
             )
@@ -666,6 +680,12 @@ class LLMClient:
         openai_extra_body: dict[str, Any] | None,
         thinking: LLMThinkingConfig | None,
     ) -> LLMMessage:
+        tool_choice = self._required_tool_choice(
+            base_url=base_url,
+            model=model,
+            tools=tools,
+            thinking=thinking,
+        )
         params = _build_openai_request(
             model=model,
             max_tokens=max_tokens,
@@ -676,9 +696,22 @@ class LLMClient:
             openai_extra_body=openai_extra_body,
             thinking=thinking,
             base_url=base_url,
+            tool_choice=tool_choice,
             stream=False,
         )
-        response = client.chat.completions.create(**params)
+        try:
+            response = client.chat.completions.create(**params)
+        except Exception as exc:
+            if tool_choice != "required" or not _is_unsupported_tool_choice_error(exc):
+                raise
+            self._mark_required_tool_choice_unsupported(
+                base_url=base_url,
+                model=model,
+                thinking=thinking,
+                error=exc,
+            )
+            params.pop("tool_choice", None)
+            response = client.chat.completions.create(**params)
         choice = response.choices[0].message if response.choices else None
         usage = _usage_from_openai(getattr(response, "usage", None))
         return LLMMessage(
@@ -688,6 +721,49 @@ class LLMClient:
             ),
             usage=usage,
             raw_summary=_summarize_openai_response(response),
+        )
+
+    def _required_tool_choice(
+        self,
+        *,
+        base_url: str | None,
+        model: str,
+        tools: list[dict[str, Any]] | None,
+        thinking: LLMThinkingConfig | None,
+    ) -> str | None:
+        if not _agent_requires_tool_call(tools):
+            return None
+        key = _required_tool_choice_cache_key(base_url, model, thinking)
+        unsupported = getattr(self, "_unsupported_required_tool_choice", set())
+        return None if key in unsupported else "required"
+
+    def _mark_required_tool_choice_unsupported(
+        self,
+        *,
+        base_url: str | None,
+        model: str,
+        thinking: LLMThinkingConfig | None,
+        error: Exception,
+    ) -> None:
+        unsupported = getattr(self, "_unsupported_required_tool_choice", None)
+        if unsupported is None:
+            unsupported = set()
+            self._unsupported_required_tool_choice = unsupported
+        unsupported.add(_required_tool_choice_cache_key(base_url, model, thinking))
+        status_events = getattr(self, "_status_events", None)
+        if isinstance(status_events, list):
+            status_events.append(
+                "[CC-MINI-COMPAT] upstream rejected tool_choice=required; "
+                "retrying with automatic tool selection"
+            )
+        self._append_llm_log(
+            "tool_choice_compatibility_fallback",
+            {
+                "base_url": base_url or "",
+                "model": model,
+                "thinking_enabled": bool(thinking and thinking.enabled),
+                "error": self.error_message(error),
+            },
         )
 
     @staticmethod
@@ -771,6 +847,8 @@ class _OpenAIStream:
         openai_extra_body: dict[str, Any] | None,
         thinking: LLMThinkingConfig | None = None,
         base_url: str | None = None,
+        allow_required_tool_choice: bool = True,
+        required_tool_choice_rejected: Any = None,
         response_logger: Any = None,
         raw_logger: Any = None,
     ):
@@ -779,6 +857,7 @@ class _OpenAIStream:
         self._thinking = thinking or LLMThinkingConfig()
         self._response_logger = response_logger
         self._raw_logger = raw_logger
+        self._required_tool_choice_rejected = required_tool_choice_rejected
         self._params = _build_openai_request(
             model=model,
             max_tokens=max_tokens,
@@ -789,6 +868,11 @@ class _OpenAIStream:
             openai_extra_body=openai_extra_body,
             thinking=thinking,
             base_url=base_url,
+            tool_choice=(
+                "required"
+                if allow_required_tool_choice and _agent_requires_tool_call(tools)
+                else None
+            ),
             stream=True,
         )
         self._stream = None
@@ -801,7 +885,15 @@ class _OpenAIStream:
         self.text_stream: Iterator[str] = iter(())
 
     def __enter__(self):
-        self._stream = self._client.chat.completions.create(**self._params)
+        try:
+            self._stream = self._client.chat.completions.create(**self._params)
+        except Exception as exc:
+            if self._params.get("tool_choice") != "required" or not _is_unsupported_tool_choice_error(exc):
+                raise
+            self._params.pop("tool_choice", None)
+            if callable(self._required_tool_choice_rejected):
+                self._required_tool_choice_rejected(exc)
+            self._stream = self._client.chat.completions.create(**self._params)
         self.text_stream = self._iter_text()
         return self
 
@@ -1237,6 +1329,7 @@ def _build_openai_request(
     openai_extra_body: dict[str, Any] | None,
     thinking: LLMThinkingConfig | None = None,
     base_url: str | None = None,
+    tool_choice: str | None = None,
     stream: bool,
 ) -> dict[str, Any]:
     params: dict[str, Any] = {
@@ -1247,6 +1340,8 @@ def _build_openai_request(
     }
     if tools:
         params["tools"] = [_tool_schema_to_openai(tool) for tool in tools]
+        if tool_choice is not None:
+            params["tool_choice"] = tool_choice
     if effort and supports_reasoning_effort(_OPENAI_PROVIDER, model):
         params["reasoning_effort"] = effort
     extra_body = _with_thinking_extra_body(
@@ -1257,6 +1352,59 @@ def _build_openai_request(
     if extra_body:
         params["extra_body"] = extra_body
     return params
+
+
+def _agent_requires_tool_call(tools: list[dict[str, Any]] | None) -> bool:
+    """Require a tool only for the explicit finish-based agent protocol."""
+    return any(
+        isinstance(tool, dict) and str(tool.get("name", "")) == "finish"
+        for tool in (tools or [])
+    )
+
+
+def _required_tool_choice_cache_key(
+    base_url: str | None,
+    model: str,
+    thinking: LLMThinkingConfig | None,
+) -> tuple[str, str, bool]:
+    return (
+        (base_url or "").strip().rstrip("/").lower(),
+        model.strip().lower(),
+        bool(thinking and thinking.enabled),
+    )
+
+
+def _is_unsupported_tool_choice_error(exc: Exception) -> bool:
+    status_code = getattr(exc, "status_code", None)
+    response = getattr(exc, "response", None)
+    if status_code is None and response is not None:
+        status_code = getattr(response, "status_code", None)
+    try:
+        if int(status_code) != 400:
+            return False
+    except (TypeError, ValueError):
+        return False
+
+    values: list[Any] = [
+        str(exc),
+        getattr(exc, "message", ""),
+        getattr(exc, "body", None),
+    ]
+    if response is not None:
+        try:
+            values.append(response.json())
+        except Exception:
+            values.append(getattr(response, "text", ""))
+    text = " ".join(
+        json.dumps(value, ensure_ascii=False, default=str)
+        if isinstance(value, (dict, list))
+        else str(value or "")
+        for value in values
+    ).lower()
+    return "tool_choice" in text and any(
+        marker in text
+        for marker in ("does not support", "not support", "unsupported", "invalid")
+    )
 
 
 def _to_openai_messages(system: str | None, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1273,19 +1421,27 @@ def _to_openai_messages(system: str | None, messages: list[dict[str, Any]]) -> l
                 block for block in content
                 if isinstance(block, dict) and block.get("type") == "tool_result"
             ]
-            if tool_results and len(tool_results) == len(content):
-                for block in tool_results:
-                    out.append({
-                        "role": "tool",
-                        "tool_call_id": block.get("tool_use_id", ""),
-                        "content": _tool_result_to_text(block.get("content", "")),
-                    })
-                continue
+            non_tool_results = [
+                block for block in content
+                if not (isinstance(block, dict) and block.get("type") == "tool_result")
+            ]
+            for block in tool_results:
+                out.append({
+                    "role": "tool",
+                    "tool_call_id": block.get("tool_use_id", ""),
+                    "content": _tool_result_to_text(block.get("content", "")),
+                })
 
-            out.append({
-                "role": "user",
-                "content": _user_content_blocks_to_openai(content),
-            })
+            if non_tool_results:
+                out.append({
+                    "role": "user",
+                    "content": _user_content_blocks_to_openai(non_tool_results),
+                })
+            elif not tool_results:
+                out.append({
+                    "role": "user",
+                    "content": _user_content_blocks_to_openai(content),
+                })
             continue
 
         if role == "assistant" and isinstance(content, list):

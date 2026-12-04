@@ -3,6 +3,7 @@ import json
 import re
 import ast
 from collections import defaultdict
+from pipeline.function_identity import function_ref_name, function_ref_owner
 
 class DataManager:
     def __init__(self, source_path,include_dict,all_pointer_funcs,include_dict_without_fn_pointer,has_test=True):
@@ -14,9 +15,28 @@ class DataManager:
         self.include_dict_without_fn_pointer = include_dict_without_fn_pointer
         self.all_pointer_funcs = all_pointer_funcs
         self.comment = "// 注意：该函数不允许修改，因为工程中其他文件中的函数也调用了他们，如果修改了，会影响其他文件内函数的功能，只允许调用该函数\n"
+        self.declaration_sidecars = []
         for f in source_path:
             with open(f, 'r') as file:
                 self.data.append(json.load(file))
+            sidecar_path = os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(f))),
+                'decl_json',
+                os.path.basename(f),
+            )
+            sidecar = {}
+            if os.path.isfile(sidecar_path):
+                try:
+                    with open(sidecar_path, 'r', encoding='utf-8') as declaration_file:
+                        loaded_sidecar = json.load(declaration_file)
+                    if (
+                        isinstance(loaded_sidecar, dict)
+                        and loaded_sidecar.get('status') in {'pass', 'partial'}
+                    ):
+                        sidecar = loaded_sidecar
+                except (OSError, json.JSONDecodeError):
+                    sidecar = {}
+            self.declaration_sidecars.append(sidecar)
 
         # Build a fast function -> source index lookup for ownership resolution.
         self.func_to_indices = defaultdict(list)
@@ -30,7 +50,14 @@ class DataManager:
         self._decl_depends_cache = {}
         for idx, jsonfile in enumerate(self.data):
             source_name = self.source_names[idx]
-            decl_details = self._extract_decl_details(jsonfile.get('extra', ''))
+            sidecar = self.declaration_sidecars[idx]
+            decl_details = {
+                name: str(declaration.get('code', '') or '')
+                for declaration in sidecar.get('declarations', [])
+                if isinstance(declaration, dict)
+                for name in declaration.get('names', [])
+                if isinstance(name, str) and name.isidentifier()
+            } if sidecar else self._extract_decl_details(jsonfile.get('extra', ''))
             self.source_decl_details[source_name] = decl_details
             for decl_name in decl_details.keys():
                 if source_name not in self.decl_to_sources[decl_name]:
@@ -139,6 +166,72 @@ class DataManager:
             for name, detail in self.source_decl_details.get(source_name, {}).items()
             if self.decl_owner_map.get(name, '') == source_name
         }
+
+    def get_related_c_declarations(
+        self,
+        func_names,
+        respect_scope=True,
+        preferred_source='',
+    ):
+        selected_ids = set()
+        sidecar_indexes = set()
+        for func_name in func_names or []:
+            _, _, index = self.get_content(
+                func_name,
+                respect_scope=respect_scope,
+                preferred_source=preferred_source,
+            )
+            if index == -1 or index >= len(self.declaration_sidecars):
+                continue
+            sidecar = self.declaration_sidecars[index]
+            function_dependencies = sidecar.get('function_dependencies', {})
+            if not isinstance(function_dependencies, dict):
+                continue
+            selected_ids.update(
+                str(value)
+                for value in function_dependencies.get(function_ref_name(func_name), [])
+                if str(value)
+            )
+            sidecar_indexes.add(index)
+
+        records_by_id = {}
+        ordered_records = []
+        for index in sorted(sidecar_indexes):
+            for declaration in self.declaration_sidecars[index].get('declarations', []):
+                if not isinstance(declaration, dict) or not declaration.get('id'):
+                    continue
+                declaration_id = str(declaration['id'])
+                records_by_id[declaration_id] = declaration
+                ordered_records.append(declaration)
+
+        stack = list(selected_ids)
+        while stack:
+            declaration_id = stack.pop()
+            declaration = records_by_id.get(declaration_id)
+            if not declaration:
+                continue
+            for dependency in declaration.get('dependencies', []):
+                dependency_id = str(dependency)
+                if dependency_id and dependency_id not in selected_ids:
+                    selected_ids.add(dependency_id)
+                    stack.append(dependency_id)
+        return [
+            dict(declaration)
+            for declaration in ordered_records
+            if str(declaration.get('id', '')) in selected_ids
+        ]
+
+    def get_source_c_declarations(self, source_name):
+        if source_name not in self.source_names:
+            return []
+        index = self.source_names.index(source_name)
+        if index >= len(self.declaration_sidecars):
+            return []
+        return [
+            dict(declaration)
+            for declaration in self.declaration_sidecars[index].get('declarations', [])
+            if isinstance(declaration, dict) and str(declaration.get('code', '') or '').strip()
+        ]
         
     def get_index_by_source_name(self,source_name):
         return self.source_names.index(source_name)
@@ -182,6 +275,8 @@ class DataManager:
         return include_files_indices, all_include_files
 
     def get_content(self, func_name, respect_scope=True, preferred_source=''):
+        qualified_owner = function_ref_owner(func_name)
+        func_name = function_ref_name(func_name)
         include_scope = set(range(len(self.data)))
         if respect_scope:
             include_scope = set(getattr(self, 'include_files_indices', range(len(self.data))))
@@ -189,17 +284,30 @@ class DataManager:
         if not candidate_indices:
             return "", "", -1
 
+        if qualified_owner:
+            if qualified_owner not in self.source_names:
+                return "", "", -1
+            qualified_idx = self.source_names.index(qualified_owner)
+            if qualified_idx not in candidate_indices:
+                return "", "", -1
+            jsonfile = self.data[qualified_idx]
+            return jsonfile[func_name], jsonfile["extra"], qualified_idx
+
         if preferred_source and preferred_source in self.source_names:
             preferred_idx = self.source_names.index(preferred_source)
             if preferred_idx in candidate_indices:
                 jsonfile = self.data[preferred_idx]
                 return jsonfile[func_name], jsonfile["extra"], preferred_idx
 
+        if len(candidate_indices) != 1:
+            return "", "", -1
         i = candidate_indices[0]
         jsonfile = self.data[i]
         return jsonfile[func_name], jsonfile["extra"], i
 
     def get_source_name_by_func_name(self, func_name, preferred_source='', respect_scope=True):
+        qualified_owner = function_ref_owner(func_name)
+        func_name = function_ref_name(func_name)
         include_scope = set(range(len(self.data)))
         if respect_scope:
             include_scope = set(getattr(self, 'include_files_indices', range(len(self.data))))
@@ -207,30 +315,44 @@ class DataManager:
         if not candidate_indices:
             return ''
 
+        if qualified_owner:
+            if qualified_owner not in self.source_names:
+                return ''
+            qualified_idx = self.source_names.index(qualified_owner)
+            return qualified_owner if qualified_idx in candidate_indices else ''
+
         if preferred_source and preferred_source in self.source_names:
             preferred_idx = self.source_names.index(preferred_source)
             if preferred_idx in candidate_indices:
                 return preferred_source
 
+        if len(candidate_indices) != 1:
+            return ''
         return self.source_names[candidate_indices[0]]
 
     def get_result(self, func_name, results, respect_scope=True, preferred_source=''):
+        storage_name = function_ref_name(func_name)
         owner = self.get_source_name_by_func_name(
             func_name,
             preferred_source=preferred_source,
             respect_scope=respect_scope,
         )
-        if owner and func_name in results.get(owner, {}):
-            return results[owner][func_name]
+        if owner and storage_name in results.get(owner, {}):
+            return results[owner][storage_name]
+        if function_ref_owner(func_name):
+            return ''
 
         include_scope = set(getattr(self, 'all_include_files', [])) if respect_scope else None
+        candidates = []
         for k, v in results.items() :
-            if func_name in v and (include_scope is None or k in include_scope):
-                return v[func_name]
-        return ''
+            if storage_name in v and (include_scope is None or k in include_scope):
+                candidates.append(v[storage_name])
+        return candidates[0] if len(candidates) == 1 else ''
 
     def get_direct_child_functions(self, func_name, funcs_child):
         children = funcs_child.get(func_name, []) or []
+        if not children:
+            children = funcs_child.get(function_ref_name(func_name), []) or []
         ordered = []
         seen = set()
         for child_fun in children:
@@ -277,7 +399,7 @@ class DataManager:
                     if len(child_func_content) + len(child_context_ret) > prompt_limit:
                         child_context.add(child_func_content.lstrip().split('\n', 1)[0].replace('{', ';'))
                     else:
-                        child_funs += child_fun + ","
+                        child_funs += function_ref_name(child_fun) + ","
                         child_context.add(child_func_content)
                     child_context_ret = '\n'.join(extra_contents + list(child_context))
         child_context_ret = '\n'.join(extra_contents + list(child_context))
@@ -290,7 +412,7 @@ class DataManager:
             preferred_source=preferred_source,
         )
         child_context = source_context
-        child_funs = func_name + ","
+        child_funs = function_ref_name(func_name) + ","
         if func_name in funcs_child:
             all_child_funs = (
                 self.get_direct_child_functions(func_name, funcs_child)
@@ -304,7 +426,7 @@ class DataManager:
                     respect_scope=respect_scope,
                     preferred_source=preferred_source,
                 ) == '':
-                    child_funs += child_fun + ","
+                    child_funs += function_ref_name(child_fun) + ","
                     source_context, source_extra, _ = self.get_content(
                         child_fun,
                         respect_scope=respect_scope,
@@ -317,7 +439,8 @@ class DataManager:
         before_details = ''
         seen_details = set()
         converted_dict = {}
-        raw_details = set()
+        raw_details = []
+        seen_raw_details = set()
         for func_name in func_names:
             _, _, i = self.get_content(
                 func_name,
@@ -338,8 +461,9 @@ class DataManager:
             details_index = source_extra.find('extract_info')
             if details_index != -1:
                 detail = source_extra[details_index:]
-                if detail not in raw_details:
-                    raw_details.add(detail)
+                if detail not in seen_raw_details:
+                    seen_raw_details.add(detail)
+                    raw_details.append(detail)
 
         before_details = repr(converted_dict)
         # try:

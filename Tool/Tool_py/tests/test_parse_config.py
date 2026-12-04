@@ -10,7 +10,14 @@ from unittest.mock import patch
 TOOL_PY_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOL_PY_ROOT))
 
-from parse_config import ProjectPaths, _resolve_env_reference, configure_llm_env, read_config, setup_project_directories
+from parse_config import (
+    ProjectPaths,
+    _resolve_env_reference,
+    configure_llm_env,
+    get_project_kind,
+    read_config,
+    setup_project_directories,
+)
 
 
 class ParseConfigTest(unittest.TestCase):
@@ -126,6 +133,65 @@ max_retries = 5
 
             self.assertEqual(cfg["Paths"]["output_project_name"], "test_project")
             self.assertEqual(cfg["Paths"]["output_dir"], str((config_root / "../Output/example/Output").resolve()))
+
+    def test_get_project_kind_defaults_to_library_and_reads_executable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_root = root / "configs"
+            config_root.mkdir()
+            default_config = config_root / "default.ini"
+            default_config.write_text("[Paths]\noutput_project_name = test_project\n", encoding="utf-8")
+            executable_config = config_root / "executable.ini"
+            executable_config.write_text(
+                """
+[Project]
+kind = executable
+
+[Paths]
+output_project_name = test_project
+""".lstrip(),
+                encoding="utf-8",
+            )
+
+            self.assertEqual(get_project_kind(read_config(str(default_config))), "library")
+            self.assertEqual(get_project_kind(read_config(str(executable_config))), "executable")
+
+    def test_setup_project_directories_removes_main_from_executable_excludes(self):
+        cfg = configparser.ConfigParser()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            template_dir = root / "template_project"
+            template_dir.mkdir()
+            (template_dir / "Cargo.toml").write_text("[package]\nname = \"template\"\n", encoding="utf-8")
+            (template_dir / "Cargo.lock").write_text("# lock\n", encoding="utf-8")
+
+            cfg["Project"] = {"kind": "executable"}
+            cfg["LLM_API_Keys"] = {}
+            cfg["Paths"] = {
+                "tmp_dir": str(root / "tmp"),
+                "output_dir": str(root / "out"),
+                "output_project_name": "verify_project",
+                "compile_commands_path": str(root / "compile_commands.json"),
+            }
+            cfg["Params"] = {"excluded_functions": "extra, main, run_test"}
+            cfg["ExcludeFiles"] = {"files": ""}
+            cfg["Settings"] = {
+                "model": "openai",
+                "enable_english_prompt": "false",
+                "enable_multi_models": "false",
+            }
+
+            _, _, _, _, params, _ = setup_project_directories(
+                cfg,
+                project_paths=ProjectPaths(
+                    tool_root=str(root),
+                    tool_py_root=str(root),
+                    template_project_dir=str(template_dir),
+                ),
+            )
+
+            self.assertEqual(params["project_kind"], "executable")
+            self.assertEqual(params["excluded_functions"], "extra,run_test")
 
     def test_read_config_resolves_inherited_paths_relative_to_declaring_config(self):
         with tempfile.TemporaryDirectory() as tmp:

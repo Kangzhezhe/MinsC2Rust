@@ -1,0 +1,190 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ds-test.local/schemas/translation-context.schema.json",
+  "title": "Pre-translation semantic and dependency guidance",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "status",
+    "project_kind",
+    "project_summary",
+    "module_summaries",
+    "key_functions",
+    "external_interfaces",
+    "dependency_decisions"
+  ],
+  "properties": {
+    "schema_version": {"const": 1},
+    "status": {
+      "type": "string",
+      "enum": ["complete", "partial", "blocked"]
+    },
+    "project_kind": {
+      "type": "string",
+      "enum": ["library", "executable"]
+    },
+    "project_summary": {"$ref": "#/$defs/non_empty_string"},
+    "module_summaries": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/module_summary"}
+    },
+    "key_functions": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/key_function"}
+    },
+    "external_interfaces": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/external_interface"}
+    },
+    "dependency_decisions": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/dependency_decision"}
+    },
+    "delivery_contract": {"$ref": "#/$defs/delivery_contract"},
+    "limitations": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/non_empty_string"}
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "non_empty_string": {
+      "type": "string",
+      "minLength": 1
+    },
+    "string_array": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/non_empty_string"}
+    },
+    "module_summary": {
+      "type": "object",
+      "required": ["source", "role", "invariants", "evidence"],
+      "properties": {
+        "source": {"$ref": "#/$defs/non_empty_string"},
+        "role": {"$ref": "#/$defs/non_empty_string"},
+        "invariants": {"$ref": "#/$defs/string_array"},
+        "evidence": {"$ref": "#/$defs/string_array"}
+      },
+      "additionalProperties": false
+    },
+    "key_function": {
+      "type": "object",
+      "required": ["source", "function", "role", "evidence"],
+      "properties": {
+        "source": {"$ref": "#/$defs/non_empty_string"},
+        "function": {"$ref": "#/$defs/non_empty_string"},
+        "role": {"$ref": "#/$defs/non_empty_string"},
+        "side_effects": {"$ref": "#/$defs/string_array"},
+        "invariants": {"$ref": "#/$defs/string_array"},
+        "external_interface_ids": {"$ref": "#/$defs/string_array"},
+        "evidence": {"$ref": "#/$defs/string_array"}
+      },
+      "additionalProperties": false
+    },
+    "external_interface": {
+      "type": "object",
+      "required": [
+        "id",
+        "c_dependency",
+        "role",
+        "core",
+        "used_by_sources",
+        "evidence"
+      ],
+      "properties": {
+        "id": {"$ref": "#/$defs/non_empty_string"},
+        "c_dependency": {"$ref": "#/$defs/non_empty_string"},
+        "role": {"$ref": "#/$defs/non_empty_string"},
+        "core": {"type": "boolean"},
+        "used_by_sources": {"$ref": "#/$defs/string_array"},
+        "evidence": {"$ref": "#/$defs/string_array"}
+      },
+      "additionalProperties": false
+    },
+    "cargo_dependency_value": {
+      "oneOf": [
+        {"$ref": "#/$defs/non_empty_string"},
+        {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "type": ["string", "boolean", "number", "array"],
+            "items": {"type": "string"}
+          }
+        }
+      ]
+    },
+    "dependency_decision": {
+      "type": "object",
+      "required": [
+        "interface_id",
+        "strategy",
+        "status",
+        "rationale",
+        "cargo_dependencies",
+        "evidence"
+      ],
+      "properties": {
+        "interface_id": {"$ref": "#/$defs/non_empty_string"},
+        "strategy": {
+          "type": "string",
+          "enum": [
+            "native_rust_crate",
+            "safe_wrapper_crate",
+            "rust_reimplementation",
+            "ffi",
+            "unsupported",
+            "not_required"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["approved", "proposed", "blocked"]
+        },
+        "rationale": {"$ref": "#/$defs/non_empty_string"},
+        "cargo_dependencies": {
+          "type": "object",
+          "additionalProperties": {"$ref": "#/$defs/cargo_dependency_value"}
+        },
+        "api_probe": {
+          "$ref": "#/$defs/non_empty_string",
+          "description": "Minimal Rust module items that compile against the declared Cargo dependencies and exercise the specific safe API claimed by this decision."
+        },
+        "adapter_module": {"type": "string"},
+        "evidence": {"$ref": "#/$defs/string_array"}
+      },
+      "additionalProperties": false
+    },
+    "delivery_contract": {
+      "type": "object",
+      "required": ["artifact_kind", "required_exports"],
+      "properties": {
+        "artifact_kind": {"type": "string", "enum": ["cdylib"]},
+        "required_exports": {
+          "type": "array",
+          "minItems": 1,
+          "items": {"$ref": "#/$defs/required_export"}
+        }
+      },
+      "additionalProperties": false
+    },
+    "required_export": {
+      "type": "object",
+      "required": [
+        "source",
+        "function",
+        "symbol",
+        "abi",
+        "preserve_c_signature"
+      ],
+      "properties": {
+        "source": {"$ref": "#/$defs/non_empty_string"},
+        "function": {"$ref": "#/$defs/non_empty_string"},
+        "symbol": {"$ref": "#/$defs/non_empty_string"},
+        "abi": {"type": "string", "enum": ["C"]},
+        "preserve_c_signature": {"const": true}
+      },
+      "additionalProperties": false
+    }
+  }
+}

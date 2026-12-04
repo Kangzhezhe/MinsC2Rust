@@ -1,4 +1,7 @@
+import json
 from pathlib import Path
+from typing import Any
+
 from .base import Tool, ToolResult
 from .ignored_paths import ignored_path_message, is_ignored_tool_path
 
@@ -19,10 +22,12 @@ class FileWriteTool(Tool):
         "required": ["file_path", "content"],
     }
 
-    def execute(self, file_path: str, content: str) -> ToolResult:
+    def execute(self, file_path: str, content: Any) -> ToolResult:
         path = Path(file_path)
         if is_ignored_tool_path(path):
             return ToolResult(content=ignored_path_message(path, operation="write"), is_error=True)
+        if not isinstance(content, str):
+            content = json.dumps(content, ensure_ascii=False, indent=2, default=str) + "\n"
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content, encoding="utf-8")

@@ -57,6 +57,15 @@ def generate_translation_report(
     runtime_status = _read_json(resolve_existing_artifact(output_path, "runtime_status.json"), {})
     source_runtime_status = _read_json(resolve_existing_artifact(output_path, "source_runtime_status.json"), {})
     repair_records = _read_json(resolve_existing_artifact(output_path, "repair_records.json"), {})
+    retired_functions = _read_json(resolve_existing_artifact(output_path, "retired_functions.json"), {})
+    blackbox_report = _read_json(output_path / "blackbox" / "blackbox_report.json", {})
+    pretranslation_path = _pretranslation_report_path(output_path)
+    pretranslation_report = _read_json(pretranslation_path, {})
+    module_integration = _read_json(
+        output_path / "module_integration" / "integration_report.json",
+        {},
+    )
+    delivery_audit = _read_json(output_path / "delivery_audit.json", {})
 
     app_log_text = _read_text(output_path / "app.log")
     run_log_text = _read_text(resolve_existing_artifact(output_path, "run.log"))
@@ -81,6 +90,18 @@ def generate_translation_report(
     )
     repairs_summary = _build_repairs_summary(repair_records)
     quality_guards = _build_quality_guard_summary(checkpoint)
+    retirement_summary = {
+        "total": len(retired_functions) if isinstance(retired_functions, dict) else 0,
+        "status_counts": {},
+        "functions": retired_functions if isinstance(retired_functions, dict) else {},
+    }
+    for metadata in retirement_summary["functions"].values():
+        if not isinstance(metadata, dict):
+            continue
+        status_name = str(metadata.get("status", "retired_pending") or "retired_pending")
+        retirement_summary["status_counts"][status_name] = (
+            retirement_summary["status_counts"].get(status_name, 0) + 1
+        )
     marker_summary = {
         "app.log": _count_markers(app_log_text),
         "run.log": _count_markers(run_log_text),
@@ -88,14 +109,52 @@ def generate_translation_report(
     hotspots = _build_hotspots(pass_entries, repair_records)
 
     cargo_test = verification.get("cargo_test", {})
-    status = "passed" if cargo_test.get("ok") is True else "failed"
-    if cargo_test.get("status") == "skipped":
-        status = "not_verified"
+    status, status_basis, report_warnings = _derive_report_outcome(
+        cargo_test=cargo_test,
+        blackbox_report=blackbox_report,
+    )
+    module_integration_status = str(
+        module_integration.get("status", "") or ""
+    ).strip().lower()
+    blackbox_status = str(blackbox_report.get("status", "") or "").strip().lower()
+    has_blackbox_outcome = blackbox_status in {"pass", "fail", "incomplete"}
+    blackbox_passed = blackbox_status == "pass"
+    if has_blackbox_outcome:
+        if blackbox_passed and module_integration_status not in {
+            "",
+            "pass",
+            "not_applicable",
+        }:
+            report_warnings.append(
+                str(
+                    module_integration.get("message", "")
+                    or "module integration did not pass"
+                )
+                + "; executable blackbox acceptance remains authoritative"
+            )
+    elif module_integration_status == "pass":
+        status = "passed"
+        status_basis = "module_integration"
+    elif module_integration_status not in {"", "not_applicable"}:
+            status = "failed"
+            status_basis = "module_integration"
+    if delivery_audit and str(delivery_audit.get("status", "") or "") != "pass":
+        report_warnings.append(
+            str(delivery_audit.get("message", "") or "delivery diagnostics incomplete")
+            + "; delivery diagnostics do not affect semantic acceptance"
+        )
+    if str(pretranslation_report.get("status", "") or "") == "partial":
+        report_warnings.append(
+            "pre-translation discovery is partial: "
+            + str(pretranslation_report.get("message", "") or "evidence is incomplete")
+        )
 
     generated_at = datetime.now(timezone.utc).isoformat()
     report = {
         "generated_at": generated_at,
         "status": status,
+        "status_basis": status_basis,
+        "warnings": report_warnings,
         "output_dir": str(output_path),
         "summary": {
             "total_time": final_log_summary.get("total_time", ""),
@@ -113,14 +172,33 @@ def generate_translation_report(
             "pending_functions": state_summary["pending_functions"],
             "error_functions": state_summary["error_functions"],
             "repair_records": repairs_summary["total"],
+            "retired_functions": retirement_summary["total"],
         },
         "verification": verification,
+        "blackbox": {
+            "status": str(blackbox_report.get("status", "") or ""),
+            "semantic_status": str(blackbox_report.get("semantic_status", "") or ""),
+            "message": str(blackbox_report.get("message", "") or ""),
+            "warnings": [
+                str(warning)
+                for warning in (blackbox_report.get("warnings") or [])
+                if str(warning or "").strip()
+            ],
+        },
+        "pretranslation": {
+            "status": str(pretranslation_report.get("status", "") or ""),
+            "message": str(pretranslation_report.get("message", "") or ""),
+            "gate": dict(pretranslation_report.get("gate") or {}),
+        },
+        "module_integration": module_integration,
+        "delivery_audit": delivery_audit,
         "runtime_check": runtime_check_summary,
         "state": state_summary,
         "quality_guards": quality_guards,
         "cost": cost_summary,
         "hotspots": hotspots,
         "repairs": repairs_summary,
+        "retirements": retirement_summary,
         "log_markers": marker_summary,
         "artifacts": _build_artifacts(output_path),
     }
@@ -128,6 +206,31 @@ def generate_translation_report(
     _write_json(output_path / "report.json", report)
     (output_path / "report.md").write_text(_render_markdown(report), encoding="utf-8")
     return report
+
+
+def _derive_report_outcome(
+    *,
+    cargo_test: Dict[str, Any],
+    blackbox_report: Dict[str, Any],
+) -> tuple[str, str, List[str]]:
+    warnings: List[str] = []
+    if blackbox_report:
+        blackbox_status = str(blackbox_report.get("status", "") or "").strip().lower()
+        status = "passed" if blackbox_status == "pass" else "failed"
+        if status == "passed" and cargo_test.get("ok") is False:
+            returncode = cargo_test.get("returncode")
+            returncode_text = f", returncode={returncode}" if returncode is not None else ""
+            warnings.append(
+                "auxiliary cargo test failed"
+                f"{returncode_text} after executable blackbox acceptance passed; "
+                "final status follows blackbox"
+            )
+        return status, "executable_blackbox", warnings
+
+    if cargo_test.get("status") == "skipped":
+        return "not_verified", "cargo_test", warnings
+    status = "passed" if cargo_test.get("ok") is True else "failed"
+    return status, "cargo_test", warnings
 
 
 def _resolve_output_dir(path: Path) -> Path:
@@ -146,6 +249,10 @@ def _read_json(path: Path, default: Any) -> Any:
         return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return default
+
+
+def _pretranslation_report_path(output_path: Path) -> Path:
+    return output_path / "discovery" / "pretranslation_report.json"
 
 
 def _read_text(path: Path) -> str:
@@ -458,6 +565,8 @@ def _build_artifacts(output_path: Path) -> Dict[str, str]:
         "source_runtime_status.json",
         "source_runtime_pass_cache.json",
         "repair_records.json",
+        "retired_functions.json",
+        "delivery_audit.json",
         "all_error_funcs_content.json",
     ]
     artifacts = {
@@ -468,6 +577,17 @@ def _build_artifacts(output_path: Path) -> Dict[str, str]:
     verify_project = output_path / "verify_project"
     if verify_project.exists():
         artifacts["verify_project"] = str(verify_project)
+    extra_artifacts = {
+        "blackbox_report.json": output_path / "blackbox" / "blackbox_report.json",
+        "oracle_bundle.json": output_path / "blackbox" / "oracle" / "oracle_bundle.json",
+        "pretranslation_report.json": _pretranslation_report_path(output_path),
+        "module_integration_report.json": (
+            output_path / "module_integration" / "integration_report.json"
+        ),
+    }
+    for name, path in extra_artifacts.items():
+        if path.exists():
+            artifacts[name] = str(path)
     return artifacts
 
 
@@ -482,6 +602,11 @@ def _render_markdown(report: Dict[str, Any]) -> str:
     artifacts = report["artifacts"]
     runtime_check = report.get("runtime_check", {})
     quality_guards = report.get("quality_guards", {})
+    blackbox = report.get("blackbox", {})
+    pretranslation = report.get("pretranslation", {})
+    module_integration = report.get("module_integration", {})
+    delivery_audit = report.get("delivery_audit", {})
+    retirements = report.get("retirements", {})
 
     lines = [
         "# Translation Run Report",
@@ -489,6 +614,7 @@ def _render_markdown(report: Dict[str, Any]) -> str:
         "## Summary",
         "",
         f"- status: `{report['status']}`",
+        f"- status basis: `{report.get('status_basis', '')}`",
         f"- total time: `{summary.get('total_time') or ''}`",
         f"- retries: `{summary.get('retries')}`",
         f"- regenerations: `{summary.get('regenerations')}`",
@@ -498,31 +624,89 @@ def _render_markdown(report: Dict[str, Any]) -> str:
         f"- pending functions: `{summary.get('pending_functions')}`",
         f"- error functions: `{summary.get('error_functions')}`",
         f"- repair records: `{summary.get('repair_records')}`",
+        f"- retired functions: `{summary.get('retired_functions')}`",
         f"- runtime check mode: `{runtime_check.get('mode')}`",
         f"- runtime check enabled: `{runtime_check.get('enabled')}`",
-        "",
-        "## Quality Guards",
-        "",
-        f"- AST split success: `{quality_guards.get('ast_split_success_count', 0)}`",
-        f"- AST split failure: `{quality_guards.get('ast_split_failure_count', 0)}`",
-        f"- AST fallback used: `{quality_guards.get('ast_fallback_used_count', 0)}`",
-        f"- round-trip verify success: `{quality_guards.get('roundtrip_verify_success_count', 0)}`",
-        f"- round-trip verify failure: `{quality_guards.get('roundtrip_verify_failure_count', 0)}`",
-        "",
-        "## Verification",
-        "",
-        f"- command: `{cargo_test.get('command')}`",
-        f"- status: `{cargo_test.get('status')}`",
-        f"- ok: `{cargo_test.get('ok')}`",
-        f"- returncode: `{cargo_test.get('returncode')}`",
-        f"- elapsed seconds: `{cargo_test.get('elapsed_seconds')}`",
     ]
+    for warning in report.get("warnings") or []:
+        lines.append(f"- warning: {_sanitize_text(str(warning), limit=1000)}")
+    lines.extend(
+        [
+            "",
+            "## Quality Guards",
+            "",
+            f"- AST split success: `{quality_guards.get('ast_split_success_count', 0)}`",
+            f"- AST split failure: `{quality_guards.get('ast_split_failure_count', 0)}`",
+            f"- AST fallback used: `{quality_guards.get('ast_fallback_used_count', 0)}`",
+            f"- round-trip verify success: `{quality_guards.get('roundtrip_verify_success_count', 0)}`",
+            f"- round-trip verify failure: `{quality_guards.get('roundtrip_verify_failure_count', 0)}`",
+            "",
+            "## Verification",
+            "",
+            f"- command: `{cargo_test.get('command')}`",
+            f"- status: `{cargo_test.get('status')}`",
+            f"- ok: `{cargo_test.get('ok')}`",
+            f"- returncode: `{cargo_test.get('returncode')}`",
+            f"- elapsed seconds: `{cargo_test.get('elapsed_seconds')}`",
+        ]
+    )
+    if delivery_audit:
+        lines.extend(
+            [
+                "",
+                "## Delivery Diagnostics",
+                "",
+                f"- status: `{delivery_audit.get('status', '')}`",
+                f"- affects acceptance: `{delivery_audit.get('affects_acceptance', False)}`",
+                f"- message: {_sanitize_text(str(delivery_audit.get('message', '') or ''), limit=1000)}",
+                f"- completeness/inspection issues: `{len(delivery_audit.get('violations') or [])}`",
+                f"- advisory findings: `{len(delivery_audit.get('non_blocking_findings') or [])}`",
+            ]
+        )
+    if module_integration:
+        lines.extend(
+            [
+                "",
+                "## Module Integration",
+                "",
+                f"- status: `{module_integration.get('status', '')}`",
+                f"- semantic status: `{module_integration.get('semantic_status', '')}`",
+                f"- message: {_sanitize_text(str(module_integration.get('message', '') or ''), limit=1000)}",
+            ]
+        )
     if cargo_test.get("reason"):
         lines.append(f"- reason: `{cargo_test.get('reason')}`")
     if cargo_test.get("stderr_tail"):
         lines.extend(["", "### cargo test stderr tail", "", "```text", cargo_test["stderr_tail"], "```"])
     if cargo_test.get("stdout_tail"):
         lines.extend(["", "### cargo test stdout tail", "", "```text", cargo_test["stdout_tail"], "```"])
+    if blackbox.get("status"):
+        lines.extend(
+            [
+                "",
+                "## Executable Blackbox",
+                "",
+                f"- status: `{blackbox.get('status')}`",
+                f"- semantic status: `{blackbox.get('semantic_status')}`",
+            ]
+        )
+        if blackbox.get("message"):
+            lines.append(f"- message: {_sanitize_text(str(blackbox.get('message')), limit=1000)}")
+        for warning in blackbox.get("warnings") or []:
+            lines.append(f"- warning: {_sanitize_text(str(warning), limit=1000)}")
+    if pretranslation.get("status"):
+        lines.extend(
+            [
+                "",
+                "## Pre-translation Discovery",
+                "",
+                f"- status: `{pretranslation.get('status')}`",
+            ]
+        )
+        if pretranslation.get("message"):
+            lines.append(
+                f"- message: {_sanitize_text(str(pretranslation.get('message')), limit=1000)}"
+            )
 
     lines.extend(
         [
@@ -560,6 +744,23 @@ def _render_markdown(report: Dict[str, Any]) -> str:
         lines.extend(["", "### Reconciliation Issues", ""])
         for issue in state["reconciliation"]["issues"]:
             lines.append(f"- {_sanitize_text(issue, limit=500)}")
+
+    lines.extend(["", "## Function Retirements", ""])
+    for status_name, count in sorted((retirements.get("status_counts") or {}).items()):
+        lines.append(f"- {status_name}: `{count}`")
+    if not retirements.get("status_counts"):
+        lines.append("- none")
+    functions = retirements.get("functions") or {}
+    if functions:
+        lines.extend(["", "| function | status | reason | caller action |", "| --- | --- | --- | --- |"])
+        for function_ref, metadata in sorted(functions.items()):
+            if not isinstance(metadata, dict):
+                continue
+            lines.append(
+                f"| `{function_ref}` | `{metadata.get('status', '')}` | "
+                f"{_sanitize_text(str(metadata.get('reason', '')), limit=240)} | "
+                f"{_sanitize_text(str(metadata.get('caller_action', '')), limit=240)} |"
+            )
 
     lines.extend(["", "## Cost", ""])
     global_cost = cost.get("global") or {}

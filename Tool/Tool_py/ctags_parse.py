@@ -20,7 +20,7 @@ def _normalize_definition(text, max_len=1200):
     text = re.sub(r"\n{3,}", "\n\n", text)
     text = text.strip()
     if len(text) > max_len:
-        text = text[:max_len].rstrip() + " /* truncated */"
+        return ""
     return text
 
 

@@ -12,8 +12,8 @@ from typing import Dict, List, Optional, Set, Tuple
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir, os.pardir)))
 
-from utils import normalize_rust_module_name
 from pipeline.rust_archive import RustArchiveBuilder
+from pipeline.rust_module_names import RustModuleNameRegistry
 
 
 class AutoRepairActions:
@@ -82,7 +82,7 @@ class AutoRepairActions:
         source_name: str,
         include_files: List[str],
     ) -> Set[str]:
-        module_name = normalize_rust_module_name(source_name)
+        module_name = RustModuleNameRegistry(archive.keys()).module_for_source(source_name)
         module_sources, _ = self._build_module_sources(archive, include_files)
         module_text = module_sources.get(module_name, "")
         return self._collect_declared_identifiers({"extra": module_text})

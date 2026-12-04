@@ -226,7 +226,7 @@ def run_reference_aligned_arraylist_smoke(
     base_config_path: Path,
     derived_config_path: Path,
     output_root: Path,
-    reference_output_dir: Path,
+    reference_output_dir: Path | None,
     python_executable: str = sys.executable,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     clean_output: bool = False,
@@ -242,7 +242,6 @@ def run_reference_aligned_arraylist_smoke(
     base_config_path = base_config_path.resolve()
     derived_config_path = derived_config_path.resolve()
     output_root = output_root.resolve()
-    reference_output_dir = reference_output_dir.resolve()
 
     if clean_output and output_root.exists():
         if output_root.is_dir():
@@ -275,8 +274,14 @@ def run_reference_aligned_arraylist_smoke(
                 cargo_results=(),
             )
 
-    comparison = compare_smoke_outputs(config.output_dir, reference_output_dir)
-    issues.extend(comparison.issues)
+    comparison = None
+    if reference_output_dir is not None:
+        try:
+            comparison = compare_smoke_outputs(config.output_dir, reference_output_dir.resolve())
+        except (OSError, ValueError) as exc:
+            issues.append(f"unable to read smoke reference: {exc}")
+        else:
+            issues.extend(comparison.issues)
 
     verify_project_dir = config.output_dir / "verify_project"
     if not verify_project_dir.exists():
@@ -461,7 +466,7 @@ def main(argv: Iterable[str] | None = None) -> int:
     run.add_argument("--base-config", required=True, type=Path)
     run.add_argument("--derived-config", required=True, type=Path)
     run.add_argument("--output-root", required=True, type=Path)
-    run.add_argument("--reference-output", required=True, type=Path)
+    run.add_argument("--reference-output", type=Path)
     run.add_argument("--python", default=sys.executable)
     run.add_argument("--clean-output", action="store_true")
 

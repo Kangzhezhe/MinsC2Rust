@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+import json
 from pathlib import Path
 
 from cc_mini.tools.file_read import FileReadTool
@@ -10,6 +11,15 @@ from cc_mini.tools.grep_tool import GrepTool
 
 
 class InternalLogIgnoreTest(unittest.TestCase):
+    def test_write_serializes_structured_content_as_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "plan.json"
+
+            result = FileWriteTool().execute(str(path), {"status": "draft", "cases": []})
+
+            self.assertFalse(result.is_error)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"status": "draft", "cases": []})
+
     def test_read_refuses_internal_llm_logs(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

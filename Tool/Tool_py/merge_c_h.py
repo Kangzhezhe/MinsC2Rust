@@ -3,6 +3,8 @@ import os
 import re
 import sys
 import json
+import hashlib
+from collections import defaultdict
 from parse_config import read_config
 
 # 读取文件内容
@@ -202,16 +204,57 @@ def read_compile_commands(filename):
         return json.load(file)
 
 
-def process_compile_commands(compile_commands_path, write_back=False):
+def _relocate_known_moved_path(path, project_root):
+    if not path:
+        return path
+    normalized = os.path.abspath(os.path.expanduser(path))
+    if os.path.exists(normalized):
+        return normalized
+
+    marker = f"{os.sep}benchmarks{os.sep}contest-master{os.sep}"
+    if marker in normalized:
+        candidate = normalized.replace(marker, f"{os.sep}benchmarks{os.sep}contest{os.sep}", 1)
+        if os.path.exists(candidate):
+            return candidate
+
+    try:
+        rel = os.path.relpath(normalized, project_root)
+    except ValueError:
+        return normalized
+    parts = rel.split(os.sep)
+    if len(parts) >= 2 and parts[0] == "benchmarks" and parts[1] == "contest-master":
+        candidate = os.path.join(project_root, "benchmarks", "contest", *parts[2:])
+        if os.path.exists(candidate):
+            return os.path.abspath(candidate)
+
+    return normalized
+
+
+def _relocate_known_moved_string(value, project_root):
+    if not value:
+        return value
+    text = str(value)
+    old = f"{project_root}{os.sep}benchmarks{os.sep}contest-master{os.sep}"
+    new = f"{project_root}{os.sep}benchmarks{os.sep}contest{os.sep}"
+    if old in text:
+        return text.replace(old, new)
+    return text
+
+
+def process_compile_commands(compile_commands_path, write_back=False, project_root=None):
     compile_commands = read_compile_commands(compile_commands_path)
     
     # Locate project root: Tool/Tool_py/../../ -> project root
-    project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../'))
+    project_root = os.path.abspath(
+        project_root or os.path.join(os.path.dirname(__file__), '../../')
+    )
     
     for entry in compile_commands:
         # 1. Fix directory
         if 'directory' in entry and entry['directory'].startswith('/app'):
             entry['directory'] = entry['directory'].replace('/app', project_root)
+        if 'directory' in entry and entry['directory']:
+            entry['directory'] = _relocate_known_moved_path(entry['directory'], project_root)
 
         # 2. Fix file
         if 'file' in entry and entry['file'].startswith('/app'):
@@ -222,10 +265,13 @@ def process_compile_commands(compile_commands_path, write_back=False):
             base_dir = entry.get('directory', '')
             if base_dir:
                 entry['file'] = os.path.normpath(os.path.join(base_dir, entry['file']))
+        if 'file' in entry and entry['file']:
+            entry['file'] = _relocate_known_moved_path(entry['file'], project_root)
 
         # 3. Fix command string
         if 'command' in entry:
             entry['command'] = entry['command'].replace('/app', project_root)
+            entry['command'] = _relocate_known_moved_string(entry['command'], project_root)
         
         # 4. Fix arguments (if present)?
         # Usually 'command' is enough if present.
@@ -238,7 +284,7 @@ def process_compile_commands(compile_commands_path, write_back=False):
                 elif arg.startswith('-I/app'):
                      updated_arguments.append(arg.replace('/app', project_root))
                 else:
-                    updated_arguments.append(arg)
+                    updated_arguments.append(_relocate_known_moved_string(arg, project_root))
             entry['arguments'] = updated_arguments
 
         # 5. Handle missing command but present arguments (original logic)
@@ -273,10 +319,85 @@ def _extract_preprocess_flags(entry):
     return _dedupe_keep_order(flags)
 
 
-def process_files(compile_commands_path, output_dir, excluded_files = {"framework"}):
+LAST_SOURCE_ID_MAP = {}
+
+
+def get_last_source_id_map():
+    return dict(LAST_SOURCE_ID_MAP)
+
+
+def _build_source_id_map(compile_commands):
+    source_files = list(
+        dict.fromkeys(
+            os.path.abspath(entry.get('file', ''))
+            for entry in compile_commands
+            if str(entry.get('file', '') or '').endswith('.c')
+        )
+    )
+    basename_counts = {}
+    for path in source_files:
+        stem = os.path.splitext(os.path.basename(path))[0]
+        basename_counts[stem] = basename_counts.get(stem, 0) + 1
+    try:
+        common_root = os.path.commonpath(source_files) if source_files else ''
+    except ValueError:
+        common_root = ''
+
+    mapping = {}
+    for path in source_files:
+        stem = os.path.splitext(os.path.basename(path))[0]
+        if basename_counts.get(stem, 0) == 1:
+            mapping[path] = stem
+            continue
+        relative = os.path.relpath(path, common_root) if common_root else path
+        digest = hashlib.sha256(relative.replace(os.sep, '/').encode('utf-8')).hexdigest()[:10]
+        mapping[path] = f"{stem}__{digest}"
+    return mapping
+
+
+def _project_owned_include_dirs(include_dirs, source_roots):
+    """Return include directories whose resolved paths are inside an owned root."""
+    if isinstance(source_roots, (str, bytes, os.PathLike)):
+        source_roots = [source_roots]
+    roots = [
+        os.path.realpath(os.path.abspath(os.path.expanduser(str(root))))
+        for root in source_roots or []
+        if root
+    ]
+    roots = _dedupe_keep_order(roots)
+    if not roots:
+        return []
+    owned = []
+    for include_dir in include_dirs:
+        candidate = os.path.realpath(
+            os.path.abspath(os.path.expanduser(str(include_dir)))
+        )
+        for root in roots:
+            try:
+                if os.path.commonpath((root, candidate)) == root:
+                    owned.append(include_dir)
+                    break
+            except ValueError:
+                continue
+    return _dedupe_keep_order(owned)
+
+
+def process_files(
+    compile_commands_path,
+    output_dir,
+    excluded_files={"framework"},
+    *,
+    source_root=None,
+):
     # 读取 compile_commands.json 文件
     # Keep compile_commands immutable by default to avoid permission failures.
     compile_commands = process_compile_commands(compile_commands_path, write_back=False)
+    source_id_map = _build_source_id_map(compile_commands)
+    LAST_SOURCE_ID_MAP.clear()
+    LAST_SOURCE_ID_MAP.update(source_id_map)
+    ids_by_basename = defaultdict(list)
+    for source_path, source_id in source_id_map.items():
+        ids_by_basename[os.path.splitext(os.path.basename(source_path))[0]].append(source_id)
 
     # 存储每个 .c 文件及其包含的 .h 文件的字典
     include_dict = {}
@@ -288,6 +409,16 @@ def process_files(compile_commands_path, output_dir, excluded_files = {"framewor
     for entry in compile_commands:
         all_include_dirs.extend(_extract_include_dirs(entry))
     all_include_dirs = _dedupe_keep_order(all_include_dirs)
+    source_roots = [source_root]
+    source_roots.extend(
+        os.path.dirname(os.path.abspath(str(entry.get('file', '') or '')))
+        for entry in compile_commands
+        if str(entry.get('file', '') or '').endswith('.c')
+    )
+    standalone_include_dirs = _project_owned_include_dirs(
+        all_include_dirs,
+        source_roots,
+    )
 
     # 处理每个 .c 文件
     for entry in compile_commands:
@@ -303,7 +434,10 @@ def process_files(compile_commands_path, output_dir, excluded_files = {"framewor
         output_sub_dir = os.path.join(output_dir, sub_dir)
         os.makedirs(output_sub_dir, exist_ok=True)
 
-        output_filename = os.path.join(output_sub_dir, os.path.basename(c_filename))
+        source_id = source_id_map.get(os.path.abspath(c_filename))
+        if not source_id:
+            source_id = os.path.splitext(os.path.basename(c_filename))[0]
+        output_filename = os.path.join(output_sub_dir, source_id + '.c')
 
         include_dirs = _extract_include_dirs(entry)
         preprocess_flags = _extract_preprocess_flags(entry)
@@ -315,16 +449,20 @@ def process_files(compile_commands_path, output_dir, excluded_files = {"framewor
             all_file_paths.append(output_filename)
         
         filtered_files = [f for f in included_files if f not in excluded_files]
-        key = os.path.splitext(os.path.basename(c_filename))[0]
+        key = source_id
+        resolved_dependencies = []
+        for dependency in filtered_files:
+            candidates = ids_by_basename.get(dependency, [])
+            resolved_dependencies.append(candidates[0] if len(candidates) == 1 else dependency)
         
         if key not in excluded_files:
-            include_dict[key] = [f for f in filtered_files if f != key]
+            include_dict[key] = [f for f in resolved_dependencies if f != key]
             processed_c_files.add(key)  # 记录已处理的.c文件基础名称
 
     # 处理独立的.h文件（没有对应.c文件的头文件）
     standalone_h_files = []
 
-    for include_dir in all_include_dirs:
+    for include_dir in standalone_include_dirs:
         if os.path.exists(include_dir):
             for root, dirs, files in os.walk(include_dir):
                 for filename in files:
@@ -379,9 +517,19 @@ if __name__ == '__main__':
         sys.exit(1)
     config_path = sys.argv[1]
     cfg = read_config(config_path)
-    compile_commands_path = cfg['Paths']['compile_commands_path']
+    from src.pipeline.compile_targets import prepare_compile_target
+
+    resolution = prepare_compile_target(cfg)
+    compile_commands_path = os.path.join(
+        cfg['Paths']['tmp_dir'],
+        'compile_commands.normalized.json',
+    )
     tmp_dir = cfg['Paths']['tmp_dir']
 
     # 处理文件并获取包含的 .h 文件字典
-    include_dict = process_files(compile_commands_path, tmp_dir)
+    include_dict = process_files(
+        compile_commands_path,
+        tmp_dir,
+        source_root=resolution.source_root,
+    )
     # print(json.dumps(include_dict, indent=4))

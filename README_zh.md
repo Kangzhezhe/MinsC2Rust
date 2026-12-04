@@ -77,9 +77,24 @@ git clone https://github.com/Kangzhezhe/MinsC2Rust.git
 cd MinsC2Rust
 
 curl -LsSf https://astral.sh/uv/install.sh | sh
-uv venv --python 3.12
+UV_PROJECT_ENVIRONMENT="$PWD/.venv" uv sync --project Tool --locked --python 3.12 --no-install-project
 source .venv/bin/activate
-uv pip install -r Tool/requirements.txt
+```
+
+### 无需模型的验证
+
+从仓库根目录执行以下命令。测试会从当前源码生成 CMake 构建目录和编译数据库。
+
+```bash
+cmake -S benchmarks/arraylist -B benchmarks/arraylist/build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+cmake --build benchmarks/arraylist/build
+ctest --test-dir benchmarks/arraylist/build --output-on-failure
+
+cp -n configs/config.example.ini configs/config.ini
+(
+  cd Tool
+  ../.venv/bin/python -m pytest -q Tool_py/tests/test_parse_config.py Tool_py/tests/test_smoke_runner.py Tool_py/tests/test_blackbox_schema.py
+)
 ```
 
 ## 配置
@@ -130,6 +145,9 @@ use_finish_tool = true
 ./scripts/smoke_test.sh
 ```
 
+脚本会为当前克隆生成编译数据库，调用已配置的模型并通过 Cargo 检查导出的 Rust 工程。设置 `SMOKE_REFERENCE_OUTPUT=/path/to/reference` 可额外与已有运行比较。复现实验时请记录使用的模型、服务版本和提交 SHA。
+
+
 主要输出：
 
 ```text
@@ -149,7 +167,12 @@ Output/arraylist_smoke_current/
 
 配置好 `configs/config.ini` 和 `.cc-mini.toml` 后，可以运行：
 
+从仓库根目录生成编译数据库，再从 `Tool/` 启动转译。
+
 ```bash
+cmake -S benchmarks/c-algorithm -B benchmarks/c-algorithm/build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+cmake -S benchmarks/crown/Input -B benchmarks/crown/Input/build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+
 cd Tool
 ./run.sh ../configs/config_c_algorithm.ini
 ./run.sh ../configs/config_crown.ini

@@ -17,26 +17,27 @@ from clang_callgraph import clang_callgraph
 import shutil
 import copy
 from extract_rust_func import read_json_file
-from merge_c_h import process_compile_commands, process_files
+from merge_c_h import get_last_source_id_map, process_files
 from logger import logger_init
 from utils import *
 from data_manager import DataManager
-from models.llm_model import generate_response
+from models.llm_model import DEFAULT_MAX_PROMPT_LENGTH, generate_response
 from metrics import calculate_compile_pass_rates,calculate_retry_pass_rates
 from prompts import *
+from pipeline.function_identity import function_ref_name
+from pipeline.compile_targets import prepare_compile_target
 
 total_retry_count = 0
 total_regenerate_count = 0
 total_error_count = 0
 
 
-def _write_normalized_compile_commands(compile_commands_path, tmp_dir):
-    os.makedirs(tmp_dir, exist_ok=True)
-    normalized_path = os.path.join(tmp_dir, 'compile_commands.normalized.json')
-    compile_commands = process_compile_commands(compile_commands_path, write_back=False)
-    with open(normalized_path, 'w') as f:
-        json.dump(compile_commands, f, indent=4)
-    return normalized_path
+def _write_normalized_compile_commands(cfg):
+    resolution = prepare_compile_target(cfg)
+    return (
+        os.path.join(cfg["Paths"]["tmp_dir"], "compile_commands.normalized.json"),
+        resolution.source_root,
+    )
 
 def extract_includes(text):
     # 使用正则表达式匹配 #include<> 语句
@@ -145,7 +146,11 @@ def process_func(test_source_name, func_name, depth, start_time, source_names, f
         {function_unit}
         """
         print("len of prompt:", len(prompt))
-        response = generate_response(prompt,llm_model=llm_model,max_prompt_length=35000)
+        response = generate_response(
+            prompt,
+            llm_model=llm_model,
+            max_prompt_length=int(params.get("max_prompt_chars", DEFAULT_MAX_PROMPT_LENGTH)),
+        )
         text_remove = response.replace("```c", "").replace("```", "")
         function_unit = text_remove
         with open(file_path, 'w') as f:
@@ -309,7 +314,11 @@ def get_parallel_groups(test_names, data_manager,sorted_funcs_depth,funcs_childs
             index = data_manager.get_index_by_source_name(v)
             funcs = list(data_manager.data[index].keys())
             for f in funcs :
-                if f != 'extra' and f in data_manager.all_pointer_funcs and f not in sorted_funcs_depth[k]:
+                pointer_names = {
+                    function_ref_name(ref)
+                    for ref in data_manager.all_pointer_funcs
+                }
+                if f != 'extra' and f in pointer_names and f not in sorted_funcs_depth[k]:
                     max_value = max(sorted_funcs_depth[k].values())
                     sorted_funcs_depth[k] = dict([(f, max_value)] + list(sorted_funcs_depth[k].items()))
            
@@ -402,9 +411,13 @@ async def main():
 
     llm_model = params.get('model', 'qwen')
     
-    normalized_compile_commands_path = _write_normalized_compile_commands(compile_commands_path, tmp_dir)
+    normalized_compile_commands_path, source_root = _write_normalized_compile_commands(cfg)
 
-    include_dict,all_file_paths = process_files(normalized_compile_commands_path, tmp_dir)
+    include_dict,all_file_paths = process_files(
+        normalized_compile_commands_path,
+        tmp_dir,
+        source_root=source_root,
+    )
     test_path = os.listdir(os.path.join(tmp_dir, 'test_json'))
     test_path = [os.path.join(tmp_dir, 'test_json', f) for f in test_path]
     test_names = [os.path.splitext(os.path.basename(f))[0] for f in test_path]
@@ -419,7 +432,14 @@ async def main():
         for test_name in test_names:
             include_dict[test_name]=src_names
 
-    sorted_funcs_depth,funcs_childs,include_dict,include_dict_without_fn_pointer,all_pointer_funcs = clang_callgraph(normalized_compile_commands_path,include_dict,all_file_paths,has_test=has_test)
+    sorted_funcs_depth,funcs_childs,include_dict,include_dict_without_fn_pointer,all_pointer_funcs = clang_callgraph(
+        normalized_compile_commands_path,
+        include_dict,
+        all_file_paths,
+        has_test=has_test,
+        func_result_dir=cfg['Paths']['func_result_dir'],
+        source_id_map=get_last_source_id_map(),
+    )
     logger = logger_init(os.path.join(output_dir,'app.log'))
 
     # 处理 uncovered 测试用例

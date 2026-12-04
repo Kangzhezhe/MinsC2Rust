@@ -1,8 +1,11 @@
-"""Finish tool — lets the model signal that it has finished its task and provide a final answer."""
+"""Finish tool for explicitly completing an agent task."""
 
 from __future__ import annotations
 
+import json
+
 from .base import Tool, ToolResult
+
 
 class FinishTool(Tool):
     @property
@@ -27,7 +30,8 @@ class FinishTool(Tool):
         }
 
     def execute(self, **kwargs) -> ToolResult:
-        # In practice, the engine will intercept this tool and break out of the loop,
-        # but we implement execute to fulfill the Tool interface and provide a fallback.
+        # The engine normally intercepts this tool, but direct execution remains supported.
         final_answer = kwargs.get("final_answer", "")
+        if not isinstance(final_answer, str):
+            final_answer = json.dumps(final_answer, ensure_ascii=False, default=str)
         return ToolResult(content=f"Task finished with answer: {final_answer}")

@@ -12,10 +12,25 @@ if [[ -z "${PYTHON_BIN:-}" ]]; then
 fi
 
 cd "${ROOT_DIR}"
+output_root="${ROOT_DIR}/Output/arraylist_smoke_current"
+base_config="${ROOT_DIR}/configs/config.ini"
+if [[ ! -f "$base_config" ]]; then
+  printf '%s\n' 'Copy configs/config.example.ini to configs/config.ini and configure the model before running smoke.' >&2
+  exit 1
+fi
+
+cmake -S benchmarks/arraylist -B benchmarks/arraylist/build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+
+reference_args=()
+reference_output="${SMOKE_REFERENCE_OUTPUT:-}"
+if [[ -n "$reference_output" ]]; then
+  reference_args=(--reference-output "$reference_output")
+fi
+
 "${PYTHON_BIN}" Tool/Tool_py/smoke_runner.py run-arraylist-reference-smoke \
   --tool-py-root Tool/Tool_py \
-  --base-config configs/config.ini \
-  --derived-config /tmp/tool_py_arraylist_real_smoke_reference_aligned.ini \
-  --output-root "${ROOT_DIR}/Output/arraylist_smoke_current" \
-  --reference-output "${ROOT_DIR}/Output/arraylist/Output" \
+  --base-config "$base_config" \
+  --derived-config "$output_root/smoke.ini" \
+  --output-root "$output_root" \
+  "${reference_args[@]}" \
   --clean-output

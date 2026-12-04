@@ -57,7 +57,8 @@ def get_rust_function_conversion_prompt(child_funs_c, child_funs, child_context,
 
         【可见性与工程规范】
           10. 所有函数、结构体、枚举、全局变量、全局类型定义统一使用 pub；结构体字段也使用 pub。
-          11. 允许使用 Rust 标准库，不允许使用第三方库。
+          11. 允许使用 Rust 标准库、项目级语义指导或当前 Cargo manifest 中已有的第三方依赖。
+              若保持语义确实需要新的合理依赖，必须随代码提交最小 Cargo dependency patch；不得臆造不存在的 crate/API。
           12. 对于可变全局状态，优先改为原子类型（如 AtomicUsize）并使用显式 Ordering。
 
         【一致性与可测试性】

@@ -4,8 +4,21 @@ import os
 import shutil
 import subprocess
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, List, Optional
+
+from pipeline.cargo_manifest_policy import CargoManifestPolicy
+from pipeline.rust_module_names import rust_module_source_filename
+
+
+@dataclass(frozen=True)
+class CargoSpan:
+    file: str
+    module: str
+    line: int
+    column: int
+    is_primary: bool
+    label: str = ""
 
 
 @dataclass
@@ -18,6 +31,7 @@ class CargoDiagnostic:
     line: int
     column: int
     rendered: str
+    related_spans: List[CargoSpan] = field(default_factory=list)
 
 
 @dataclass
@@ -72,6 +86,7 @@ class CargoVerifier:
         self.cache_hits = 0
         self.cache_misses = 0
         self.dependency_overrides: Dict[str, str] = {}
+        self.manifest_sections: Dict[str, object] = {}
         self.shared_target_dir = os.path.join(self.base_tmp_dir, "cargo_target_shared")
         os.makedirs(self.base_tmp_dir, exist_ok=True)
         os.makedirs(self.shared_target_dir, exist_ok=True)
@@ -88,6 +103,7 @@ class CargoVerifier:
                 line=d.line,
                 column=d.column,
                 rendered=d.rendered,
+                related_spans=list(d.related_spans or []),
             )
             for d in (result.diagnostics or [])
         ]
@@ -115,6 +131,16 @@ class CargoVerifier:
     def _make_cache_key(self, module_sources: Dict[str, str]) -> str:
         hasher = hashlib.sha256()
         hasher.update(f"verify_timeout_seconds={self.verify_timeout_seconds}\n".encode("utf-8"))
+        hasher.update(b"cargo_check_tests=1\n")
+        manifest_payload = json.dumps(
+            {
+                "dependency_overrides": self.dependency_overrides,
+                "manifest_sections": self.manifest_sections,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        hasher.update(manifest_payload.encode("utf-8", errors="ignore"))
         for module_name in sorted(module_sources.keys()):
             body = module_sources[module_name] or ""
             hasher.update(f"module::{module_name}\n".encode("utf-8"))
@@ -145,6 +171,7 @@ class CargoVerifier:
         cmd = [
             "cargo",
             "check",
+            "--tests",
             "--message-format=json",
             "--quiet",
         ]
@@ -216,7 +243,8 @@ class CargoVerifier:
         return result
 
     def _render_dependency_section(self) -> str:
-        deps: Dict[str, str] = {}
+        structured = self.manifest_sections.get("dependencies", {})
+        deps: Dict[str, object] = dict(structured) if isinstance(structured, dict) else {}
         for name, value in (self.dependency_overrides or {}).items():
             key = str(name or "").strip()
             if not key:
@@ -228,8 +256,28 @@ class CargoVerifier:
 
         lines = ["[dependencies]"]
         for dep_name in sorted(deps.keys()):
-            lines.append(f"{dep_name} = {deps[dep_name]}")
+            value = deps[dep_name]
+            if dep_name in (self.dependency_overrides or {}):
+                rendered_value = str(value)
+            else:
+                rendered_value = CargoManifestPolicy._render_value(value)
+            lines.append(f"{dep_name} = {rendered_value}")
         return "\n".join(lines) + "\n"
+
+    def _render_manifest_sections(self) -> str:
+        chunks = []
+        dependencies = self._render_dependency_section().strip()
+        if dependencies:
+            chunks.append(dependencies)
+        remaining = {
+            key: value
+            for key, value in (self.manifest_sections or {}).items()
+            if key != "dependencies"
+        }
+        rendered_remaining = CargoManifestPolicy.render_sections(remaining).strip()
+        if rendered_remaining:
+            chunks.append(rendered_remaining)
+        return "\n\n".join(chunks) + ("\n" if chunks else "")
 
     def _write_cargo_project(self, crate_name: str, src_dir: str, module_sources: Dict[str, str]) -> None:
         cargo_toml_path = os.path.join(os.path.dirname(src_dir), "Cargo.toml")
@@ -241,13 +289,16 @@ class CargoVerifier:
                 "edition = \"2021\"\n\n"
                 "[lib]\n"
                 "path = \"src/lib.rs\"\n\n"
-                + self._render_dependency_section()
+                + self._render_manifest_sections()
             )
 
         module_lines = ["#![allow(warnings)]"]
         for module_name in sorted(module_sources.keys()):
+            module_path_name = rust_module_source_filename(module_name)
+            if module_path_name != f"{module_name}.rs":
+                module_lines.append(f'#[path = "{module_path_name}"]')
             module_lines.append(f"pub mod {module_name};")
-            module_path = os.path.join(src_dir, f"{module_name}.rs")
+            module_path = os.path.join(src_dir, module_path_name)
             with open(module_path, "w", encoding="utf-8") as mf:
                 mf.write((module_sources[module_name] or "") + "\n")
 
@@ -281,7 +332,20 @@ class CargoVerifier:
 
                 spans = data.get("spans") or []
                 primary = None
+                related_spans: List[CargoSpan] = []
                 for span in spans:
+                    span_file = span.get("file_name", "") or ""
+                    span_base = os.path.basename(span_file)
+                    related_spans.append(
+                        CargoSpan(
+                            file=span_file,
+                            module=os.path.splitext(span_base)[0],
+                            line=int(span.get("line_start", 0) or 0),
+                            column=int(span.get("column_start", 0) or 0),
+                            is_primary=bool(span.get("is_primary", False)),
+                            label=str(span.get("label", "") or ""),
+                        )
+                    )
                     if span.get("is_primary"):
                         primary = span
                         break
@@ -309,6 +373,7 @@ class CargoVerifier:
                         line=line_start,
                         column=column_start,
                         rendered=rendered,
+                        related_spans=related_spans,
                     )
                 )
 

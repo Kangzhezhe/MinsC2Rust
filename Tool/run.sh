@@ -17,9 +17,13 @@ fi
 show_usage() {
     cat <<'EOF'
 Usage:
-  ./run.sh [config_path] [--skip-failed-functions] [--with-non-function-preprocess] [--only-non-function-preprocess]
+  ./run.sh [config_path] [--skip-preflight] [--skip-failed-functions] [--with-non-function-preprocess] [--only-non-function-preprocess]
 
 Options:
+  --skip-preflight
+      Skip preflight checks for this run. By default preflight writes
+      preflight_report.json/preflight_report.md to the configured output_dir
+      and stops early on fatal environment or input-project issues.
   --skip-failed-functions, --skip-failed
       Skip functions already listed in all_error_funcs_content.json
       (forces Params.skip_failed_functions=1 for this run only).
@@ -33,12 +37,17 @@ EOF
 }
 
 CONFIG_PATH=""
+SKIP_PREFLIGHT="${SKIP_PREFLIGHT:-0}"
 SKIP_FAILED_FUNCTIONS=0
 RUN_NON_FUNCTION_PREPROCESS=0
 ONLY_NON_FUNCTION_PREPROCESS=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --skip-preflight)
+            SKIP_PREFLIGHT=1
+            shift
+            ;;
         --skip-failed-functions|--skip-failed)
             SKIP_FAILED_FUNCTIONS=1
             shift
@@ -98,26 +107,32 @@ cleanup_tmp_config() {
 }
 trap cleanup_tmp_config EXIT
 
-if [[ "$SKIP_FAILED_FUNCTIONS" == "1" ]]; then
-    TMP_CONFIG_PATH=$(mktemp)
-    "$PYTHON_BIN" - "$CONFIG_PATH" "$TMP_CONFIG_PATH" <<'PY'
+TMP_CONFIG_PATH=$(mktemp)
+"$PYTHON_BIN" - "$CONFIG_PATH" "$TMP_CONFIG_PATH" "$SKIP_FAILED_FUNCTIONS" <<'PY'
+import configparser
+import os
 import sys
-from parse_config import read_config
+
+from runtime_config import materialize_runtime_config
 
 source_config_path = sys.argv[1]
 tmp_config_path = sys.argv[2]
-cfg = read_config(source_config_path)
+skip_failed_functions = sys.argv[3] == "1"
 
-if cfg.has_section("Config"):
-    cfg.remove_section("Config")
-if not cfg.has_section("Params"):
-    cfg.add_section("Params")
-cfg.set("Params", "skip_failed_functions", "1")
+materialize_runtime_config(source_config_path, tmp_config_path)
 
-with open(tmp_config_path, "w", encoding="utf-8") as f:
-    cfg.write(f)
+if skip_failed_functions:
+    cfg = configparser.ConfigParser()
+    cfg.read(tmp_config_path, encoding="utf-8")
+    if not cfg.has_section("Params"):
+        cfg.add_section("Params")
+    cfg.set("Params", "skip_failed_functions", "1")
+    with open(tmp_config_path, "w", encoding="utf-8") as f:
+        cfg.write(f)
 PY
-    CONFIG_PATH="$TMP_CONFIG_PATH"
+CONFIG_PATH="$TMP_CONFIG_PATH"
+
+if [[ "$SKIP_FAILED_FUNCTIONS" == "1" ]]; then
     echo "[run.sh] Enabled skip_failed_functions=1 for this run"
 fi
 
@@ -145,6 +160,12 @@ if [[ -n "$RUN_LOG_PATH" ]]; then
     # - stderr (e.g. progress bars) stays in terminal
     exec 1>>"$RUN_LOG_PATH"
     echo "[run.sh] Run log: $RUN_LOG_PATH" >&2
+fi
+
+if [[ "$SKIP_PREFLIGHT" != "1" ]]; then
+    "$PYTHON_BIN" ./preflight.py "$CONFIG_PATH"
+else
+    echo "[run.sh] Skipping preflight checks."
 fi
 
 "$PYTHON_BIN" ./makejson.py "$CONFIG_PATH"

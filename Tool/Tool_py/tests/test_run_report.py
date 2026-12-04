@@ -11,6 +11,9 @@ sys.path.insert(0, str(SRC_ROOT))
 from pipeline.run_report import CommandResult, generate_translation_report
 
 
+REDACTION_TEST_TOKEN = "sk-" + "a" * 24
+
+
 class RunReportTest(unittest.TestCase):
     def _write_sample_output(self, output_dir: Path) -> None:
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -88,7 +91,7 @@ class RunReportTest(unittest.TestCase):
         (output_dir / "run.log").write_text(
             "Tool error: BashTool.execute() got an unexpected keyword argument 'description'\n"
             "</|DSML|parameter>\n"
-            "token sk_test_should_be_redacted user@example.com\n",
+            f"token {REDACTION_TEST_TOKEN} user@example.com\n",
             encoding="utf-8",
         )
         verify_project = output_dir / "verify_project"
@@ -128,7 +131,7 @@ class RunReportTest(unittest.TestCase):
             self.assertIn("# Translation Run Report", report_md)
             self.assertIn("## Quality Guards", report_md)
             self.assertIn("cargo test", report_md)
-            self.assertNotIn("sk_test_should_be_redacted", report_md)
+            self.assertNotIn(REDACTION_TEST_TOKEN, report_md)
             self.assertNotIn("user@example.com", report_md)
 
     def test_failed_cargo_test_marks_report_failed(self):
@@ -150,6 +153,354 @@ class RunReportTest(unittest.TestCase):
             self.assertEqual(report["status"], "failed")
             self.assertFalse(report["verification"]["cargo_test"]["ok"])
             self.assertIn("error: test failed", report["verification"]["cargo_test"]["stderr_tail"])
+
+    def test_partial_pretranslation_is_reported_without_overriding_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir = Path(tmp) / "Output"
+            self._write_sample_output(output_dir)
+            discovery = output_dir / "discovery"
+            discovery.mkdir()
+            (discovery / "pretranslation_report.json").write_text(
+                json.dumps(
+                    {
+                        "status": "partial",
+                        "message": "runtime environment unavailable",
+                        "gate": {"partial_interfaces": ["optional_ui"]},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            report = generate_translation_report(
+                output_dir,
+                verify=True,
+                command_runner=lambda *_args: CommandResult(
+                    command="cargo test --quiet",
+                    returncode=0,
+                    stdout="",
+                    stderr="",
+                    elapsed_seconds=0.1,
+                ),
+            )
+
+            self.assertEqual(report["status"], "passed")
+            self.assertEqual(report["pretranslation"]["status"], "partial")
+            self.assertIn("pre-translation discovery is partial", report["warnings"][0])
+
+    def test_incomplete_library_module_integration_overrides_passing_cargo_test(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir = Path(tmp) / "Output"
+            self._write_sample_output(output_dir)
+            integration_dir = output_dir / "module_integration"
+            integration_dir.mkdir()
+            (integration_dir / "integration_report.json").write_text(
+                json.dumps(
+                    {
+                        "status": "incomplete",
+                        "semantic_status": "incomplete",
+                        "message": "required integration tests are missing",
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            report = generate_translation_report(
+                output_dir,
+                verify=True,
+                command_runner=lambda *_args: CommandResult(
+                    command="cargo test --quiet",
+                    returncode=0,
+                    stdout="",
+                    stderr="",
+                    elapsed_seconds=0.1,
+                ),
+            )
+
+            self.assertEqual(report["status"], "failed")
+            self.assertEqual(report["status_basis"], "module_integration")
+            self.assertEqual(report["module_integration"]["status"], "incomplete")
+
+    def test_passing_library_module_integration_is_the_status_basis(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir = Path(tmp) / "Output"
+            self._write_sample_output(output_dir)
+            integration_dir = output_dir / "module_integration"
+            integration_dir.mkdir()
+            (integration_dir / "integration_report.json").write_text(
+                json.dumps(
+                    {
+                        "status": "pass",
+                        "semantic_status": "pass",
+                        "message": "module integration stage completed",
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            report = generate_translation_report(
+                output_dir,
+                verify=True,
+                command_runner=lambda *_args: CommandResult(
+                    command="cargo test --quiet",
+                    returncode=0,
+                    stdout="",
+                    stderr="",
+                    elapsed_seconds=0.1,
+                ),
+            )
+
+            self.assertEqual(report["status"], "passed")
+            self.assertEqual(report["status_basis"], "module_integration")
+
+    def test_delivery_audit_failure_is_diagnostic_without_passing_blackbox(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir = Path(tmp) / "Output"
+            self._write_sample_output(output_dir)
+            (output_dir / "delivery_audit.json").write_text(
+                json.dumps(
+                    {
+                        "status": "fail",
+                        "message": "delivery audit found 1 violation(s)",
+                        "violations": [
+                            {
+                                "kind": "placeholder_macro",
+                                "path": "src/lib.rs",
+                                "line": 8,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            report = generate_translation_report(
+                output_dir,
+                verify=True,
+                command_runner=lambda *_args: CommandResult(
+                    command="cargo test --quiet",
+                    returncode=0,
+                    stdout="",
+                    stderr="",
+                    elapsed_seconds=0.1,
+                ),
+            )
+
+            self.assertEqual(report["status"], "passed")
+            self.assertNotEqual(report["status_basis"], "delivery_audit")
+            self.assertEqual(report["delivery_audit"]["status"], "fail")
+            self.assertIn("delivery audit found", " ".join(report["warnings"]))
+
+    def test_delivery_audit_failure_warns_when_blackbox_passed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir = Path(tmp) / "Output"
+            self._write_sample_output(output_dir)
+            blackbox_dir = output_dir / "blackbox"
+            blackbox_dir.mkdir()
+            (blackbox_dir / "blackbox_report.json").write_text(
+                json.dumps(
+                    {
+                        "status": "pass",
+                        "semantic_status": "pass",
+                        "message": "all cases passed",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (output_dir / "delivery_audit.json").write_text(
+                json.dumps(
+                    {
+                        "status": "fail",
+                        "message": "delivery audit found 1 violation(s)",
+                        "violations": [
+                            {
+                                "kind": "placeholder_macro",
+                                "path": "src/lib.rs",
+                                "line": 8,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            report = generate_translation_report(
+                output_dir,
+                verify=True,
+                command_runner=lambda *_args: CommandResult(
+                    command="cargo test --quiet",
+                    returncode=0,
+                    stdout="",
+                    stderr="",
+                    elapsed_seconds=0.1,
+                ),
+            )
+
+            self.assertEqual(report["status"], "passed")
+            self.assertEqual(report["status_basis"], "executable_blackbox")
+            self.assertEqual(report["delivery_audit"]["status"], "fail")
+            self.assertIn("delivery audit found", " ".join(report["warnings"]))
+
+    def test_passing_blackbox_is_authoritative_when_auxiliary_cargo_test_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir = Path(tmp) / "Output"
+            self._write_sample_output(output_dir)
+            blackbox_dir = output_dir / "blackbox"
+            blackbox_dir.mkdir()
+            (blackbox_dir / "blackbox_report.json").write_text(
+                json.dumps(
+                    {
+                        "status": "pass",
+                        "semantic_status": "pass",
+                        "message": "all acceptance-plan cases passed",
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            def fake_runner(command, cwd, timeout):
+                return CommandResult(
+                    command="cargo test --quiet",
+                    returncode=101,
+                    stdout="2 passed; 1 failed",
+                    stderr="error: auxiliary regression test failed",
+                    elapsed_seconds=0.2,
+                )
+
+            report = generate_translation_report(output_dir, verify=True, command_runner=fake_runner)
+
+            self.assertEqual(report["status"], "passed")
+            self.assertEqual(report["status_basis"], "executable_blackbox")
+            self.assertFalse(report["verification"]["cargo_test"]["ok"])
+            self.assertIn("auxiliary cargo test failed", " ".join(report["warnings"]))
+            report_md = (output_dir / "report.md").read_text(encoding="utf-8")
+            self.assertIn("status basis: `executable_blackbox`", report_md)
+            self.assertIn("auxiliary cargo test failed", report_md)
+            self.assertIn("error: auxiliary regression test failed", report_md)
+
+    def test_incomplete_executable_blackbox_overrides_passing_cargo_test(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir = Path(tmp) / "Output"
+            self._write_sample_output(output_dir)
+            blackbox_dir = output_dir / "blackbox"
+            blackbox_dir.mkdir()
+            (blackbox_dir / "blackbox_report.json").write_text(
+                json.dumps(
+                    {
+                        "status": "incomplete",
+                        "semantic_status": "incomplete",
+                        "message": "generated C oracle validation failed",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            oracle_dir = blackbox_dir / "oracle"
+            oracle_dir.mkdir()
+            (oracle_dir / "oracle_bundle.json").write_text("{}", encoding="utf-8")
+
+            def fake_runner(command, cwd, timeout):
+                return CommandResult(
+                    command="cargo test --quiet",
+                    returncode=0,
+                    stdout="ok",
+                    stderr="",
+                    elapsed_seconds=0.2,
+                )
+
+            report = generate_translation_report(output_dir, verify=True, command_runner=fake_runner)
+
+            self.assertEqual(report["status"], "failed")
+            self.assertEqual(report["blackbox"]["status"], "incomplete")
+            self.assertEqual(report["blackbox"]["semantic_status"], "incomplete")
+            self.assertIn("generated C oracle validation failed", report["blackbox"]["message"])
+            report_md = (output_dir / "report.md").read_text(encoding="utf-8")
+            self.assertIn("## Executable Blackbox", report_md)
+            self.assertIn("generated C oracle validation failed", report_md)
+            self.assertEqual(
+                report["artifacts"]["blackbox_report.json"],
+                str(blackbox_dir / "blackbox_report.json"),
+            )
+            self.assertEqual(
+                report["artifacts"]["oracle_bundle.json"],
+                str(oracle_dir / "oracle_bundle.json"),
+            )
+
+    def test_passing_module_integration_does_not_override_incomplete_blackbox(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir = Path(tmp) / "Output"
+            self._write_sample_output(output_dir)
+            blackbox_dir = output_dir / "blackbox"
+            blackbox_dir.mkdir()
+            (blackbox_dir / "blackbox_report.json").write_text(
+                json.dumps(
+                    {
+                        "status": "incomplete",
+                        "semantic_status": "incomplete",
+                        "message": "required host acceptance coverage is incomplete",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            integration_dir = output_dir / "module_integration"
+            integration_dir.mkdir()
+            (integration_dir / "integration_report.json").write_text(
+                json.dumps(
+                    {
+                        "status": "pass",
+                        "semantic_status": "pass",
+                        "message": "module integration stage completed",
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            report = generate_translation_report(
+                output_dir,
+                verify=True,
+                command_runner=lambda *_args: CommandResult(
+                    command="cargo test --quiet",
+                    returncode=0,
+                    stdout="",
+                    stderr="",
+                    elapsed_seconds=0.1,
+                ),
+            )
+
+            self.assertEqual(report["status"], "failed")
+            self.assertEqual(report["status_basis"], "executable_blackbox")
+
+    def test_passing_weak_oracle_warning_is_preserved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir = Path(tmp) / "Output"
+            self._write_sample_output(output_dir)
+            blackbox_dir = output_dir / "blackbox"
+            blackbox_dir.mkdir()
+            warning = "weak oracle accepted by warning policy: T1_agent_inferred"
+            (blackbox_dir / "blackbox_report.json").write_text(
+                json.dumps(
+                    {
+                        "status": "pass",
+                        "semantic_status": "pass",
+                        "message": "",
+                        "warnings": [warning],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            def fake_runner(command, cwd, timeout):
+                return CommandResult(
+                    command="cargo test --quiet",
+                    returncode=0,
+                    stdout="ok",
+                    stderr="",
+                    elapsed_seconds=0.2,
+                )
+
+            report = generate_translation_report(output_dir, verify=True, command_runner=fake_runner)
+
+            self.assertEqual(report["status"], "passed")
+            self.assertEqual(report["blackbox"]["warnings"], [warning])
+            self.assertIn(warning, (output_dir / "report.md").read_text(encoding="utf-8"))
 
     def test_verification_report_filters_cargo_warnings(self):
         with tempfile.TemporaryDirectory() as tmp:

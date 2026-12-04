@@ -11,7 +11,7 @@ import os
 import re
 import sys
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set, Tuple
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir, os.pardir)))
@@ -22,8 +22,22 @@ from prompts import (
     get_rust_function_conversion_prompt,
     get_rust_function_conversion_prompt_english,
 )
-from utils import dedupe_non_function_content, extract_related_items, normalize_rust_module_name
+from utils import (
+    dedupe_non_function_content,
+    extract_related_items,
+    normalize_rust_module_name,
+    split_rust_top_level_items_structural,
+)
 from pipeline.rust_archive import RustArchiveBuilder
+from pipeline.function_identity import (
+    canonical_rust_identifier,
+    function_ref_name,
+    function_ref_owner,
+    make_function_ref,
+    rust_identifiers_equal,
+)
+from pipeline.rust_module_names import RustModuleNameRegistry
+from pipeline.structured_translation import StructuredUnit
 
 
 @dataclass
@@ -38,6 +52,11 @@ class PromptContext:
     pointer_functions: List[str]
     bootstrap_decls: str = ""
     dependency_rust_hints: str = ""
+    dependency_rust_sources: List[str] = field(default_factory=list)
+    dependency_rust_catalog: Dict[str, Dict[str, str]] = field(default_factory=dict)
+    structured_units: List[StructuredUnit] = field(default_factory=list)
+    structured_instruction: str = ""
+    semantic_guidance: str = ""
 
 
 class PromptBuilder:
@@ -73,7 +92,8 @@ class PromptBuilder:
             source_extras[source_name] = source_extra
 
         for child_fun in direct_child_functions:
-            if child_fun == func_name:
+            child_name = function_ref_name(child_fun)
+            if child_name == function_ref_name(func_name):
                 continue
             child_func_content = self.data_manager.get_result(
                 child_fun,
@@ -101,11 +121,11 @@ class PromptBuilder:
             if child_extra and child_source_name not in source_extras:
                 source_extras[child_source_name] = child_extra
 
-            pair = (child_source_name, child_fun)
+            pair = (child_source_name, child_name)
             if pair in seen_pairs:
                 continue
             seen_pairs.add(pair)
-            source_functions[child_source_name].append((child_fun, (child_func_content or "").strip()))
+            source_functions[child_source_name].append((child_name, (child_func_content or "").strip()))
 
         rendered: List[str] = []
         for src in ordered_sources:
@@ -140,6 +160,7 @@ class PromptBuilder:
         seen_pairs: Set[Tuple[str, str]] = set()
 
         for func_name in func_names:
+            display_name = function_ref_name(func_name)
             owner_source = self.data_manager.get_source_name_by_func_name(
                 func_name,
                 preferred_source=preferred_source,
@@ -160,11 +181,11 @@ class PromptBuilder:
             if src not in ordered_sources:
                 ordered_sources.append(src)
 
-            pair = (src, func_name)
+            pair = (src, display_name)
             if pair in seen_pairs:
                 continue
             seen_pairs.add(pair)
-            grouped[src].append((func_name, c_code))
+            grouped[src].append((display_name, c_code))
 
         rendered: List[str] = []
         for src in ordered_sources:
@@ -190,7 +211,8 @@ class PromptBuilder:
         excluded_dep_notes: List[str] = []
         filtered_direct_child_functions: List[str] = []
         for child in direct_child_functions:
-            if not child or child == func_name:
+            child_name = function_ref_name(child)
+            if not child or child_name == function_ref_name(func_name):
                 continue
             owner_source = self.data_manager.get_source_name_by_func_name(
                 child,
@@ -204,7 +226,7 @@ class PromptBuilder:
                     respect_scope=False,
                 )
             if owner_source and self._is_excluded_source_name(owner_source):
-                excluded_dep_notes.append(f"- {child} (source={owner_source})")
+                excluded_dep_notes.append(f"- {child_name} (source={owner_source})")
                 continue
             filtered_direct_child_functions.append(child)
         direct_child_functions = filtered_direct_child_functions
@@ -271,8 +293,9 @@ class PromptBuilder:
             direct_child_functions=direct_child_functions,
             results=results,
         )
+        identity_context_functions = [func_name] + list(direct_child_functions)
         source_context_by_file = self._build_initial_c_context_by_file(
-            child_funs_c_list,
+            identity_context_functions,
             preferred_source=source_name,
             respect_scope=True,
         )
@@ -281,11 +304,29 @@ class PromptBuilder:
             names_list = []
             before_details = ""
             target_str = ""
+            complete_c_declarations = ""
+            related_c_declarations = []
         else:
-            names_list, before_details = self.data_manager.get_details(
-                child_funs_c_list,
+            names_list, before_details, raw_details = self.data_manager.get_details(
+                identity_context_functions,
+                return_raw=True,
                 respect_scope=True,
                 preferred_source=source_name,
+            )
+            complete_c_declarations = self._extract_complete_c_declarations(raw_details)
+            related_declaration_resolver = getattr(
+                self.data_manager,
+                "get_related_c_declarations",
+                None,
+            )
+            related_c_declarations = (
+                related_declaration_resolver(
+                    identity_context_functions,
+                    respect_scope=True,
+                    preferred_source=source_name,
+                )
+                if callable(related_declaration_resolver)
+                else []
             )
             before_details1 = extract_related_items(
                 source_context,
@@ -305,7 +346,9 @@ class PromptBuilder:
 
         funcs_child_set = set(direct_child_functions)
         pointer_functions = [
-            f for f in self.data_manager.all_pointer_funcs if f in funcs_child_set and f != func_name
+            function_ref_name(f)
+            for f in self.data_manager.all_pointer_funcs
+            if f in funcs_child_set and function_ref_name(f) != func_name
         ]
 
         if self.ablation_no_context:
@@ -392,16 +435,251 @@ class PromptBuilder:
                 source_name=source_name,
                 dep_sources=dep_sources_for_prompt,
                 results=results,
+                focus_text=source_context,
             )
             if (not self.ablation_no_constraints) and dependency_rust_hints:
                 prompt += (
                     "\n\n跨模块复用约束（高优先级）：\n"
-                    "以下只给出直接依赖模块的可复用定义节选。优先 use 复用，不要在本模块重声明同名 type/struct/enum。\n"
-                    "若本轮新增了依赖符号，请把 `use crate::...` 放入 non_function_content（即 `extra` 字段）。\n"
+                    "以下给出按预算选取的完整依赖 AST 项。优先 use 复用，不要在本模块重声明同名 type/struct/enum。\n"
+                    "这些依赖项只读，禁止复制到响应。若需要新增 `use crate::...`，"
+                    "使用模块级 AST 协议的 `// ast_add`，不要直接返回完整 module prelude。\n"
                     f"{dependency_rust_hints}\n"
                 )
         else:
             bootstrap_decls = self._build_bootstrap_decl_hints(bootstrap_sources)
+
+        semantic_guidance = ""
+        translation_context_view = getattr(self, "translation_context_view", None)
+        if translation_context_view is not None and not self.ablation_no_context:
+            semantic_guidance = str(
+                translation_context_view.render_for_function(
+                    source_name,
+                    function_ref_name(func_name),
+                )
+                or ""
+            ).strip()
+            if semantic_guidance:
+                prompt += (
+                    "\n\n项目级语义指导（有源码/构建/重放证据的约束优先；"
+                    "推断不得覆盖当前 C 源码）：\n"
+                    + semantic_guidance
+                    + "\n"
+                )
+
+        structured_units: List[StructuredUnit] = []
+        existing_target = str(results.get(source_name, {}).get(func_name, "") or "")
+        structured_units.append(
+            StructuredUnit(
+                unit_id="F1",
+                owner=source_name,
+                kind="function",
+                name=func_name,
+                allow=("replace", "retire") if existing_target.strip() else ("add", "retire"),
+                code=existing_target,
+                storage_key=func_name,
+            )
+        )
+        c_unit_index = 1
+        for c_func_ref in identity_context_functions:
+            c_func_name = function_ref_name(c_func_ref)
+            c_owner = self.data_manager.get_source_name_by_func_name(
+                c_func_ref,
+                preferred_source=source_name,
+                respect_scope=True,
+            ) or source_name
+            c_code, _, c_index = self.data_manager.get_content(
+                c_func_ref,
+                respect_scope=True,
+                preferred_source=c_owner,
+            )
+            if c_index == -1 or not str(c_code or "").strip():
+                continue
+            structured_units.append(
+                StructuredUnit(
+                    unit_id=f"C{c_unit_index}",
+                    owner=c_owner,
+                    kind="c_function",
+                    name=c_func_name,
+                    allow=("read",),
+                    code=str(c_code).strip(),
+                    language="c",
+                )
+            )
+            c_unit_index += 1
+        if related_c_declarations:
+            for declaration in related_c_declarations:
+                code = str(declaration.get("code", "") or "").strip()
+                if not code:
+                    continue
+                names = [str(name) for name in declaration.get("names", []) if str(name)]
+                structured_units.append(
+                    StructuredUnit(
+                        unit_id=f"C{c_unit_index}",
+                        owner=str(declaration.get("owner", "") or source_name),
+                        kind="c_declaration",
+                        name=names[0] if names else str(declaration.get("id", "c_declaration")),
+                        allow=("read",),
+                        code=code,
+                        language="c",
+                    )
+                )
+                c_unit_index += 1
+        else:
+            declaration_context = complete_c_declarations or str(target_str or "").strip()
+            if declaration_context:
+                structured_units.append(
+                    StructuredUnit(
+                        unit_id=f"C{c_unit_index}",
+                        owner=source_name,
+                        kind="c_declarations",
+                        name="complete_related_declarations",
+                        allow=("read",),
+                        code=declaration_context,
+                        language="c",
+                    )
+                )
+
+        rust_unit_index = 1
+        rust_context_chars = 0
+        seen_rust_units = set()
+        direct_rust_sources = list(dict.fromkeys([source_name] + dep_sources_for_prompt))
+        candidate_rust_sources = direct_rust_sources + [
+            owner for owner in results if owner not in direct_rust_sources
+        ]
+
+        def normalized_identifier(value: str) -> str:
+            return re.sub(r"_", "", str(value or "")).lower()
+
+        active_identifiers = {
+            normalized_identifier(identifier)
+            for identifier in re.findall(
+                r"[A-Za-z_][A-Za-z0-9_]*",
+                str(source_context or ""),
+            )
+            if identifier
+        }
+        rust_item_records = []
+        selected_record_indexes = set()
+        selected_global_owners = set()
+        for rust_source in candidate_rust_sources:
+            bucket = results.get(rust_source)
+            if not isinstance(bucket, dict):
+                continue
+            extra = str(bucket.get("extra", "") or "")
+            for item in split_rust_top_level_items_structural(extra, tmp_dir=None) or []:
+                if item.item_type == "Function" or not item.code.strip():
+                    continue
+                record_index = len(rust_item_records)
+                rust_item_records.append((rust_source, item))
+                item_identity = normalized_identifier(item.name)
+                if rust_source in direct_rust_sources or (
+                    item_identity and item_identity in active_identifiers
+                ):
+                    selected_record_indexes.add(record_index)
+                    if rust_source not in direct_rust_sources:
+                        selected_global_owners.add(rust_source)
+
+        changed = True
+        while changed:
+            changed = False
+            for record_index in selected_record_indexes:
+                _, item = rust_item_records[record_index]
+                active_identifiers.update(
+                    normalized_identifier(identifier)
+                    for identifier in re.findall(
+                        r"[A-Za-z_][A-Za-z0-9_]*",
+                        item.code,
+                    )
+                )
+            for record_index, (rust_source, item) in enumerate(rust_item_records):
+                if record_index in selected_record_indexes:
+                    continue
+                if (
+                    rust_source not in direct_rust_sources
+                    and rust_source not in selected_global_owners
+                ):
+                    continue
+                item_identifiers = {
+                    normalized_identifier(item.name)
+                }
+                if item.item_type == "Use":
+                    item_identifiers.update(
+                        normalized_identifier(identifier)
+                        for identifier in re.findall(
+                            r"[A-Za-z_][A-Za-z0-9_]*",
+                            item.code,
+                        )
+                    )
+                if item_identifiers & active_identifiers:
+                    selected_record_indexes.add(record_index)
+                    changed = True
+
+        for record_index, (rust_source, item) in enumerate(rust_item_records):
+            if record_index not in selected_record_indexes:
+                continue
+            identity = (rust_source, item.item_type, item.name, item.canonical)
+            if identity in seen_rust_units:
+                continue
+            projected = rust_context_chars + len(item.code)
+            if projected > 16000:
+                continue
+            seen_rust_units.add(identity)
+            structured_units.append(
+                StructuredUnit(
+                    unit_id=f"R{rust_unit_index}",
+                    owner=rust_source,
+                    kind=item.item_type,
+                    name=item.name,
+                    allow=("read",),
+                    code=item.code.strip(),
+                )
+            )
+            rust_unit_index += 1
+            rust_context_chars = projected
+
+        for child_name in direct_child_functions:
+            child_owner = self.data_manager.get_source_name_by_func_name(
+                child_name,
+                preferred_source=source_name,
+                respect_scope=False,
+            )
+            child_code = str(results.get(child_owner, {}).get(child_name, "") or "")
+            if not child_owner or not child_code.strip():
+                continue
+            identity = (child_owner, "function", child_name, child_code.strip())
+            if identity in seen_rust_units:
+                continue
+            if rust_context_chars + len(child_code) > 16000:
+                continue
+            seen_rust_units.add(identity)
+            structured_units.append(
+                StructuredUnit(
+                    unit_id=f"R{rust_unit_index}",
+                    owner=child_owner,
+                    kind="function",
+                    name=child_name,
+                    allow=("read",),
+                    code=child_code.strip(),
+                )
+            )
+            rust_unit_index += 1
+            rust_context_chars += len(child_code)
+
+        structured_instruction = (
+            "将 C 目标函数转换为保持可观察行为一致的 safe Rust。安全性是输出硬约束，不是偏好；"
+            "C 声明中的指针和已有只读 Rust 指针类型只描述待迁移接口，禁止照抄到回答。"
+            "目标 F1 必须返回完整函数定义；"
+            "生成阶段必须先完成目标函数的声明闭包：检查其签名、字段访问和函数体所需的所有类型、别名、trait、const/static、use、"
+            "impl；只要某项在请求的 M*/R* 中没有现成 Rust 定义，就必须在同一响应中通过对应 owner 的 A* 返回完整 safe Rust 项。"
+            "必要的模块级 Rust 项必须作为独立 add unit 返回，并指定现有 writable owner；一个 A* 可以包含多个相互依赖的"
+            "新辅助函数和非函数声明，但不能覆盖已有函数或声明。"
+            "F1 不能先引用尚未生成的类型，也不能依赖后续函数补齐声明。即使 F1 选择 retire，占位 signature 引用的类型也必须同期存在。"
+            "只读 unit 仅作上下文，不要复制到回答。禁止创建模块、Markdown、占位实现和解释文字。"
+            "回答中的任何函数或非函数 unit 都禁止 unsafe、裸指针、c_void、void* 和 extern C；"
+            "若共享接口需要改变，应同步修改请求提供的跨模块 F*/M*，不要保留旧指针签名；"
+            "若必须使用尚未声明的外部 crate，在返回相关 Rust 修改时同时通过 P1 提交最小 `[dependencies]` patch；"
+            "保持目标函数名与 C 语义。"
+        )
 
         return PromptContext(
             prompt=prompt,
@@ -412,6 +690,15 @@ class PromptBuilder:
             pointer_functions=pointer_functions,
             bootstrap_decls=bootstrap_decls,
             dependency_rust_hints=dependency_rust_hints,
+            dependency_rust_sources=list(dep_sources_for_prompt),
+            dependency_rust_catalog={
+                dep: dict(results.get(dep, {}))
+                for dep in dep_sources_for_prompt
+                if isinstance(results.get(dep), dict)
+            },
+            structured_units=structured_units,
+            structured_instruction=structured_instruction,
+            semantic_guidance=semantic_guidance,
         )
 
     def _format_ownership_suggestions(
@@ -573,9 +860,10 @@ class PromptBuilder:
         source_name: str,
         dep_sources: List[str],
         results: Dict[str, Dict[str, str]],
-        max_modules: int = 3,
-        max_lines_per_module: int = 8,
-        max_chars: int = 1600,
+        max_modules: int = 6,
+        max_items_per_module: int = 12,
+        max_chars: int = 12000,
+        focus_text: str = "",
     ) -> str:
         if not dep_sources:
             return ""
@@ -584,82 +872,196 @@ class PromptBuilder:
         total_chars = 0
         used_modules = 0
 
-        for dep in dep_sources:
-            if dep == source_name:
+        def identifiers(text: str) -> Set[str]:
+            return set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", str(text or "")))
+
+        records: Dict[str, Dict[str, object]] = {}
+        for dep_index, dep in enumerate(dep_sources):
+            if dep == source_name or dep in records:
                 continue
             bucket = results.get(dep)
             if not isinstance(bucket, dict) or not bucket:
                 continue
+            extra = str(bucket.get("extra") or "").strip()
+            parsed_items = (
+                split_rust_top_level_items_structural(extra, tmp_dir=None) or []
+                if extra
+                else []
+            )
+            function_signatures = []
+            for fn_name, fn_code in bucket.items():
+                if fn_name == "extra":
+                    continue
+                signature = self._extract_function_signature(str(fn_code or ""))
+                if signature:
+                    function_signatures.append((fn_name, signature))
+            records[dep] = {
+                "index": dep_index,
+                "bucket": bucket,
+                "items": parsed_items,
+                "functions": function_signatures,
+                "selected_items": set(),
+                "selected_functions": set(),
+            }
 
-            lines: List[str] = []
-            seen_line_keys: Set[str] = set()
+        if not records:
+            return ""
 
-            def add_line(raw_line: str) -> None:
-                nonlocal lines
-                line = (raw_line or "").strip()
-                if not line:
-                    return
-                key = RustArchiveBuilder._collapse_whitespace(line)
-                if key in seen_line_keys:
-                    return
-                seen_line_keys.add(key)
-                lines.append(line)
+        focus_ids = identifiers(focus_text)
+        if focus_ids:
+            active_ids = set(focus_ids)
+            for dep, record in records.items():
+                selected_functions = record["selected_functions"]
+                for fn_index, (fn_name, signature) in enumerate(record["functions"]):
+                    if fn_name in active_ids:
+                        selected_functions.add(fn_index)
+                        active_ids.update(identifiers(signature))
 
-            extra = (bucket.get("extra") or "").strip()
-            if extra:
-                for raw in extra.splitlines():
-                    stripped = raw.strip()
-                    if not stripped:
-                        continue
-                    if stripped.startswith("use ") or stripped.startswith("pub use "):
-                        continue
-                    kind, _ = RustArchiveBuilder._extract_decl_name(stripped)
-                    if kind in {"type", "struct", "enum", "trait", "const", "static", "union"}:
-                        add_line(stripped)
-                        if len(lines) >= max_lines_per_module:
-                            break
-                if len(lines) < max_lines_per_module:
-                    for raw in extra.splitlines():
-                        stripped = raw.strip()
-                        if not stripped or not RustArchiveBuilder._line_starts_with_fn_decl(stripped):
+            changed = True
+            while changed:
+                changed = False
+                for dep, record in records.items():
+                    selected_items = record["selected_items"]
+                    for item_index, item in enumerate(record["items"]):
+                        if item_index in selected_items or item.item_type == "Function":
                             continue
-                        signature = stripped.split("{", 1)[0].strip()
-                        if signature and not signature.endswith(";"):
-                            signature += ";"
-                        add_line(signature)
-                        if len(lines) >= max_lines_per_module:
-                            break
+                        declared_ids = identifiers(item.name)
+                        if declared_ids & active_ids:
+                            selected_items.add(item_index)
+                            active_ids.update(identifiers(item.code))
+                            changed = True
 
-            if len(lines) < max_lines_per_module:
-                for fn_name, fn_code in bucket.items():
-                    if fn_name == "extra":
+            for dep, record in records.items():
+                selected_functions = record["selected_functions"]
+                for fn_index, (fn_name, signature) in enumerate(record["functions"]):
+                    if fn_index in selected_functions:
                         continue
-                    trimmed_fn = RustArchiveBuilder._trim_to_function_definition((fn_code or "").strip())
-                    if not trimmed_fn:
-                        continue
-                    for raw in trimmed_fn.splitlines():
-                        stripped = raw.strip()
-                        if not stripped:
-                            continue
-                        if not RustArchiveBuilder._line_starts_with_fn_decl(stripped):
-                            break
-                        signature = stripped.split("{", 1)[0].strip()
-                        if signature and not signature.endswith(";"):
-                            signature += ";"
-                        add_line(signature)
-                        break
-                    if len(lines) >= max_lines_per_module:
-                        break
+                    if fn_name in active_ids:
+                        selected_functions.add(fn_index)
+                        active_ids.update(identifiers(signature))
 
-            if not lines:
+            has_relevant = any(
+                record["selected_items"] or record["selected_functions"]
+                for record in records.values()
+            )
+            if not has_relevant:
+                focus_ids.clear()
+
+        if not focus_ids:
+            for record in records.values():
+                record["selected_items"] = set(range(len(record["items"])))
+                record["selected_functions"] = set(range(len(record["functions"])))
+
+        def relevance(dep: str) -> Tuple[int, int]:
+            record = records[dep]
+            module_name = normalize_rust_module_name(dep)
+            qualified_mentions = len(
+                re.findall(
+                    rf"(?<![A-Za-z0-9_]){re.escape(module_name)}\s*::",
+                    focus_text,
+                )
+            )
+            score = (
+                qualified_mentions * 100
+                + len(record["selected_items"]) * 10
+                + len(record["selected_functions"]) * 6
+            )
+            return (-score, int(record["index"]))
+
+        ordered_deps = sorted(records, key=relevance)
+
+        for dep in ordered_deps:
+            record = records[dep]
+            bucket = record["bucket"]
+
+            item_blocks: List[str] = []
+            signatures: List[str] = []
+            seen_item_keys: Set[str] = set()
+            seen_signatures: Set[str] = set()
+            priority = {
+                "Struct": 0,
+                "Enum": 0,
+                "Union": 0,
+                "Type": 0,
+                "Trait": 0,
+                "TraitAlias": 0,
+                "Const": 1,
+                "Static": 1,
+                "Impl": 2,
+                "Use": 3,
+            }
+            selected_item_indexes = record["selected_items"]
+            ordered_items = sorted(
+                (
+                    (item_index, item)
+                    for item_index, item in enumerate(record["items"])
+                    if item_index in selected_item_indexes
+                ),
+                key=lambda pair: (priority.get(pair[1].item_type, 2), pair[0]),
+            )
+            for _, item in ordered_items:
+                if item.item_type == "Function":
+                    continue
+                block = str(item.code or "").strip()
+                if not block:
+                    continue
+                key = item.canonical or RustArchiveBuilder._collapse_whitespace(block)
+                if key in seen_item_keys:
+                    continue
+                seen_item_keys.add(key)
+                item_blocks.append(block)
+                if len(item_blocks) >= max_items_per_module:
+                    break
+
+            for fn_index, (_, signature) in enumerate(record["functions"]):
+                if fn_index not in record["selected_functions"]:
+                    continue
+                key = RustArchiveBuilder._collapse_whitespace(signature)
+                if key not in seen_signatures:
+                    seen_signatures.add(key)
+                    signatures.append(signature)
+
+            if not item_blocks and not signatures:
                 continue
 
             module_name = normalize_rust_module_name(dep)
-            block_lines = [f"[{module_name}] ({dep})"]
-            block_lines.extend(lines[:max_lines_per_module])
-            block = "\n".join(block_lines)
-            if total_chars + len(block) > max_chars:
+            header = f"[{module_name}] ({dep}) [只读依赖模块]"
+            remaining = max_chars - total_chars - len(header) - 2
+            if remaining <= 0:
                 break
+
+            selected_items: List[str] = []
+            for item_block in item_blocks:
+                projected = len("\n\n".join(selected_items + [item_block])) + 34
+                if projected <= remaining:
+                    selected_items.append(item_block)
+
+            selected_signatures: List[str] = []
+            used = len("\n\n".join(selected_items)) + (34 if selected_items else 0)
+            for signature in signatures:
+                projected = used + len("\n".join(selected_signatures + [signature])) + 32
+                if projected <= remaining:
+                    selected_signatures.append(signature)
+
+            if not selected_items and not selected_signatures:
+                continue
+
+            block_parts = [header]
+            if selected_items:
+                block_parts.append(
+                    "非函数 AST 项（完整、只读，禁止复制到响应）：\n```rust\n"
+                    + "\n\n".join(selected_items)
+                    + "\n```"
+                )
+            if selected_signatures:
+                block_parts.append(
+                    "可调用函数签名（只读）：\n```rust\n"
+                    + "\n".join(selected_signatures)
+                    + "\n```"
+                )
+            block = "\n".join(block_parts)
+            if total_chars + len(block) > max_chars:
+                continue
 
             blocks.append(block)
             total_chars += len(block)
@@ -670,7 +1072,10 @@ class PromptBuilder:
         if not blocks:
             return ""
 
-        return "依赖模块已有 Rust 定义（节选）:\n" + "\n\n".join(blocks)
+        return (
+            "依赖模块已有 Rust 定义（完整 AST 项，按预算选取；全部只读）：\n"
+            + "\n\n".join(blocks)
+        )
 
     def _build_fix_prompt(
         self,
@@ -680,10 +1085,26 @@ class PromptBuilder:
         diagnostic_codes: Optional[Set[str]] = None,
         editable_functions: Optional[List[str]] = None,
         readonly_dependency_hints: str = "",
+        module_repair_prompt: str = "",
     ) -> str:
         diagnostic_codes = diagnostic_codes or set()
+
+        def with_module_repair(prompt_text: str) -> str:
+            semantic = str(prompt_ctx.semantic_guidance or "").strip()
+            if semantic:
+                prompt_text = (
+                    prompt_text.rstrip()
+                    + "\n\n项目级语义指导（修复后仍须保持）：\n"
+                    + semantic
+                    + "\n"
+                )
+            repair_text = str(module_repair_prompt or "").strip()
+            if not repair_text:
+                return prompt_text
+            return prompt_text.rstrip() + "\n\n" + repair_text + "\n"
+
         if self.ablation_no_constraints:
-            return (
+            return with_module_repair(
                 "Fix the Rust compile errors below. Return code only.\n"
                 "Rust code:\n"
                 f"{template_code}\n\n"
@@ -717,7 +1138,7 @@ class PromptBuilder:
                     "8) For borrow-checker errors, use short borrow scopes and intermediate owned values "
                     "(clone Rc handles, end Ref/RefMut before reassignment), instead of broad rewrites.\n"
                 )
-            return prompt
+            return with_module_repair(prompt)
 
         before_details_compile = extract_related_items(
             compile_feedback,
@@ -815,13 +1236,22 @@ class PromptBuilder:
             )
         if prompt_ctx.dependency_rust_hints:
             dep_hints = prompt_ctx.dependency_rust_hints
-            if len(dep_hints) > 1200:
-                dep_hints = dep_hints[:1200]
+            if (
+                prompt_ctx.dependency_rust_sources
+                and prompt_ctx.dependency_rust_catalog
+            ):
+                dep_hints = self._build_dependency_rust_hints(
+                    source_name=prompt_ctx.source_name,
+                    dep_sources=prompt_ctx.dependency_rust_sources,
+                    results=prompt_ctx.dependency_rust_catalog,
+                    focus_text=template_code + "\n" + compile_feedback,
+                )
             prompt += (
                 "\n\n依赖模块可复用定义参考：\n"
                 f"{dep_hints}\n"
-                "本轮修复优先在 non_function_content（extra）补充或修正 `use crate::...`，"
-                "不要重新定义上述同名类型/符号。\n"
+                "上述依赖 AST 项只读，不要复制或重新定义其中的同名类型/符号。"
+                "需要新增 `use` 时，使用末尾模块级 AST 协议的 `// ast_add`；"
+                "不需要修改模块项时只返回目标函数。\n"
             )
         if editable_functions:
             prompt += (
@@ -839,7 +1269,7 @@ class PromptBuilder:
                 f"{readonly_dependency_hints}\n"
                 "如果需要修改其中某个直接依赖，请用 `// editable_functions_add: 函数名` 提议，系统会在下一轮把该直接依赖加入 editable 候选。\n"
             )
-        return prompt
+        return with_module_repair(prompt)
 
     @staticmethod
     def _extract_editable_function_directives(response_code: str) -> Tuple[str, List[str], List[str]]:
@@ -1085,7 +1515,7 @@ class PromptBuilder:
         if not verify_result:
             return ordered
 
-        module_sources, _ = self._build_module_sources(archive, include_files)
+        module_sources, module_to_source = self._build_module_sources(archive, include_files)
         span_cache: Dict[str, List[Tuple[str, int, int]]] = {}
         for diag in getattr(verify_result, "diagnostics", []) or []:
             if (getattr(diag, "level", "") or "") != "error":
@@ -1098,7 +1528,8 @@ class PromptBuilder:
                 span_cache[module_name] = self._build_module_function_spans(module_sources[module_name])
             fn_name = self._find_function_for_line(span_cache[module_name], line_no)
             if fn_name:
-                add_name(fn_name)
+                owner = module_to_source.get(module_name, "")
+                add_name(make_function_ref(owner, fn_name) if owner else fn_name)
         return ordered
 
     def _collect_next_round_editable_candidates(
@@ -1107,27 +1538,210 @@ class PromptBuilder:
         basis_functions: List[str],
         archive: Dict[str, Dict[str, str]],
         include_files: List[str],
+        preferred_source: str = "",
+        max_depth: Optional[int] = None,
     ) -> List[str]:
         funcs_child = self.funcs_childs.get(test_source_name, {}) or {}
         include_set = set(include_files)
         ordered: List[str] = []
         seen: Set[str] = set()
+        queued: Set[Tuple[str, str]] = set()
 
-        def add_name(name: str) -> None:
-            if not name or name in seen:
-                return
-            owner = self.data_manager.get_source_name_by_func_name(name, respect_scope=False)
+        # Keep the editable context bounded while closing over callees of the
+        # supplied component. Callers may request depth=1 for an initial
+        # target/direct scope and separately expose deeper functions as compact
+        # expandable summaries.
+        params = getattr(self, "params", {}) or {}
+        try:
+            configured_depth = (
+                params.get("structured_editable_dependency_depth", 2)
+                if max_depth is None
+                else max_depth
+            )
+            editable_depth = max(1, int(configured_depth))
+        except (TypeError, ValueError):
+            editable_depth = 2
+
+        def canonical_name(name: str) -> str:
+            storage_name = function_ref_name(name)
+            owner = function_ref_owner(name) or self.data_manager.get_source_name_by_func_name(
+                name,
+                preferred_source=preferred_source,
+                respect_scope=False,
+            )
             if not owner or owner not in include_set:
-                return
-            if not (archive.get(owner, {}).get(name, "") or "").strip():
-                return
-            seen.add(name)
-            ordered.append(name)
+                return ""
+            canonical = make_function_ref(owner, storage_name)
+            return canonical
 
-        for fn_name in basis_functions:
-            for dep_fn in self.data_manager.get_direct_child_functions(fn_name, funcs_child):
-                if dep_fn != fn_name:
-                    add_name(dep_fn)
+        def add_name(name: str) -> str:
+            canonical = canonical_name(name)
+            if not canonical or canonical in seen:
+                return canonical
+            seen.add(canonical)
+            ordered.append(canonical)
+            return canonical
+
+        def extracted_callees(fn_name: str) -> List[str]:
+            extractor = getattr(self, "_extract_direct_callees_from_c_body", None)
+            if not callable(extractor):
+                return []
+            try:
+                return list(extractor(test_source_name, fn_name) or [])
+            except (TypeError, ValueError):
+                return []
+
+        # The C/Clang graph cannot describe helpers introduced by an earlier
+        # Rust translation. Build a small Rust-only symbol index and close the
+        # same bounded graph over calls from already archived Rust functions.
+        # This is deliberately name-indexed rather than a global "all Rust
+        # functions are writable" rule, so prompt size remains bounded and
+        # duplicate names are resolved conservatively.
+        rust_functions: Dict[Tuple[str, str], Tuple[str, str]] = {}
+        rust_by_name: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
+        module_registry = RustModuleNameRegistry(include_files)
+        module_to_source = {
+            module_registry.module_for_source(owner): owner
+            for owner in include_files
+            if owner in archive
+        }
+        for owner in include_files:
+            bucket = archive.get(owner)
+            if not isinstance(bucket, dict):
+                continue
+            for storage_name, code in bucket.items():
+                if storage_name == "extra" or not str(code or "").strip():
+                    continue
+                emitted_name = RustArchiveBuilder._extract_rust_function_name_from_code(
+                    str(code or "")
+                )
+                if not emitted_name:
+                    continue
+                identity = (owner, storage_name)
+                emitted_identity = canonical_rust_identifier(emitted_name)
+                rust_functions[(owner, emitted_identity)] = identity
+                rust_by_name[emitted_identity].append(identity)
+
+        rust_call_pattern = re.compile(
+            r"(?<![A-Za-z0-9_.:])((?:[A-Za-z_][A-Za-z0-9_]*::)*)"
+            r"((?:r#)?[A-Za-z_][A-Za-z0-9_]*)\s*\("
+        )
+        rust_call_keywords = {
+            "if", "for", "while", "loop", "match", "return", "Some",
+            "None", "Ok", "Err", "Box", "Vec", "String", "format",
+        }
+
+        def archived_rust_code(identity: Tuple[str, str]) -> str:
+            owner, storage_name = identity
+            return str((archive.get(owner, {}) or {}).get(storage_name, "") or "")
+
+        def extracted_rust_callees(fn_name: str) -> List[str]:
+            owner = function_ref_owner(fn_name)
+            storage_name = function_ref_name(fn_name)
+            if not owner:
+                owner = canonical_name(fn_name).split("::", 1)[0]
+            code = ""
+            identity: Optional[Tuple[str, str]] = None
+            bucket = archive.get(owner, {}) if owner else {}
+            if isinstance(bucket, dict):
+                candidate = str(bucket.get(storage_name, "") or "")
+                if candidate and RustArchiveBuilder._extract_rust_function_name_from_code(candidate):
+                    identity = (owner, storage_name)
+                    code = candidate
+                else:
+                    for candidate_key, candidate_code in bucket.items():
+                        if candidate_key == "extra":
+                            continue
+                        emitted = RustArchiveBuilder._extract_rust_function_name_from_code(
+                            str(candidate_code or "")
+                        )
+                        if rust_identifiers_equal(emitted, storage_name):
+                            identity = (owner, candidate_key)
+                            code = str(candidate_code or "")
+                            break
+            if identity is None or not code:
+                return []
+
+            result: List[str] = []
+            seen_calls: Set[str] = set()
+            for match in rust_call_pattern.finditer(code):
+                path_prefix = str(match.group(1) or "")
+                emitted_called_name = str(match.group(2) or "")
+                called_name = canonical_rust_identifier(emitted_called_name)
+                if (
+                    not emitted_called_name.startswith("r#")
+                    and called_name in rust_call_keywords
+                ):
+                    continue
+                candidates: List[Tuple[str, str]] = []
+                if path_prefix:
+                    parts = [part for part in path_prefix.split("::") if part]
+                    module_name = parts[-1] if parts else ""
+                    qualified_owner = module_to_source.get(module_name, "")
+                    if qualified_owner:
+                        candidates = [
+                            candidate
+                            for candidate in rust_by_name.get(called_name, [])
+                            if candidate[0] == qualified_owner
+                        ]
+                if not candidates:
+                    same_owner = [
+                        candidate
+                        for candidate in rust_by_name.get(called_name, [])
+                        if candidate[0] == owner
+                    ]
+                    candidates = same_owner or rust_by_name.get(called_name, [])
+                if len(candidates) != 1:
+                    continue
+                candidate_owner, candidate_storage = candidates[0]
+                candidate_ref = make_function_ref(candidate_owner, candidate_storage)
+                if candidate_ref not in seen_calls:
+                    seen_calls.add(candidate_ref)
+                    result.append(candidate_ref)
+            return result
+
+        queue: List[Tuple[str, int]] = []
+        for basis in basis_functions:
+            canonical = canonical_name(basis)
+            if not canonical:
+                continue
+            identity = (function_ref_owner(canonical), function_ref_name(canonical))
+            if identity not in queued:
+                queued.add(identity)
+                queue.append((canonical, 0))
+
+        while queue:
+            fn_name, depth = queue.pop(0)
+            if depth >= editable_depth:
+                continue
+            dependencies = list(
+                self.data_manager.get_direct_child_functions(fn_name, funcs_child)
+                or []
+            )
+            # Clang edges remain authoritative. Source extraction only fills
+            # calls omitted because of macros or incomplete graph output.
+            dependencies.extend(extracted_callees(fn_name))
+            dependencies.extend(extracted_rust_callees(fn_name))
+            for dep_fn in dependencies:
+                dep_canonical = canonical_name(dep_fn)
+                if not dep_canonical:
+                    continue
+                if (
+                    function_ref_owner(dep_canonical),
+                    function_ref_name(dep_canonical),
+                ) == (
+                    function_ref_owner(fn_name),
+                    function_ref_name(fn_name),
+                ):
+                    continue
+                add_name(dep_canonical)
+                dep_identity = (
+                    function_ref_owner(dep_canonical),
+                    function_ref_name(dep_canonical),
+                )
+                if dep_identity not in queued:
+                    queued.add(dep_identity)
+                    queue.append((dep_canonical, depth + 1))
         return ordered
 
     def _reconcile_editable_functions(
@@ -1140,6 +1754,7 @@ class PromptBuilder:
         include_files: List[str],
         pinned_names: Optional[Set[str]] = None,
         next_round_candidate_names: Optional[List[str]] = None,
+        preferred_source: str = "",
     ) -> List[str]:
         pinned = set(pinned_names or set())
         include_set = set(include_files)
@@ -1148,20 +1763,40 @@ class PromptBuilder:
         remove_names = set(remove_names or [])
         next_round_candidates = set(next_round_candidate_names or [])
 
+        def identity(name: str) -> Tuple[str, str]:
+            storage_name = function_ref_name(name)
+            owner = function_ref_owner(name) or self.data_manager.get_source_name_by_func_name(
+                name,
+                preferred_source=preferred_source,
+                respect_scope=False,
+            )
+            return owner, storage_name
+
         def is_available(name: str) -> bool:
             if not name:
                 return False
-            owner = self.data_manager.get_source_name_by_func_name(name, respect_scope=False)
+            owner, storage_name = identity(name)
             if not owner or owner not in include_set:
                 return False
-            return bool((archive.get(owner, {}).get(name, "") or "").strip())
+            return bool((archive.get(owner, {}).get(storage_name, "") or "").strip())
 
         ordered: List[str] = []
-        seen: Set[str] = set()
+        seen: Set[Tuple[str, str]] = set()
         for name in required + add_names + current:
-            if not name or name in seen:
+            if not name:
                 continue
-            if not is_available(name) and name not in pinned:
+            item_identity = identity(name)
+            if item_identity in seen:
+                continue
+            # A function discovered from the C call graph may not have a Rust
+            # body yet. Keep it as an add-capable F* unit instead of dropping
+            # it from the scope; otherwise the model has no legal place to
+            # translate a missing helper.
+            if (
+                not is_available(name)
+                and name not in pinned
+                and name not in next_round_candidates
+            ):
                 continue
             if (
                 name in add_names
@@ -1171,24 +1806,37 @@ class PromptBuilder:
                 and name not in next_round_candidates
             ):
                 continue
-            seen.add(name)
-            ordered.append(name)
+            seen.add(item_identity)
+            owner, storage_name = item_identity
+            ordered.append(
+                make_function_ref(owner, storage_name)
+                if owner
+                else storage_name
+            )
 
-        protected = set(required) | pinned
-        ordered = [name for name in ordered if name in protected or name not in remove_names]
+        protected_identities = {identity(name) for name in required + list(pinned)}
+        removed_identities = {identity(name) for name in remove_names}
+        ordered = [
+            name
+            for name in ordered
+            if identity(name) in protected_identities
+            or identity(name) not in removed_identities
+        ]
 
         if len(ordered) > self.fix_editable_function_limit:
             trimmed: List[str] = []
-            trimmed_seen: Set[str] = set()
+            trimmed_seen: Set[Tuple[str, str]] = set()
             for name in ordered:
-                if name in protected and name not in trimmed_seen:
-                    trimmed_seen.add(name)
+                item_identity = identity(name)
+                if item_identity in protected_identities and item_identity not in trimmed_seen:
+                    trimmed_seen.add(item_identity)
                     trimmed.append(name)
             for name in ordered:
                 if len(trimmed) >= self.fix_editable_function_limit:
                     break
-                if name not in trimmed_seen:
-                    trimmed_seen.add(name)
+                item_identity = identity(name)
+                if item_identity not in trimmed_seen:
+                    trimmed_seen.add(item_identity)
                     trimmed.append(name)
             ordered = trimmed
 
@@ -1206,11 +1854,16 @@ class PromptBuilder:
         include_set = set(include_files)
         preserve_type_blocks = self._diagnostics_require_type_bodies(diagnostic_codes)
         for fn_name in editable_functions:
-            owner = self.data_manager.get_source_name_by_func_name(fn_name, respect_scope=False)
+            storage_name = function_ref_name(fn_name)
+            owner = function_ref_owner(fn_name) or self.data_manager.get_source_name_by_func_name(
+                fn_name,
+                preferred_source=preferred_source,
+                respect_scope=False,
+            )
             if not owner or owner not in include_set:
                 continue
-            if (archive.get(owner, {}).get(fn_name, "") or "").strip():
-                grouped[owner].append(fn_name)
+            if (archive.get(owner, {}).get(storage_name, "") or "").strip():
+                grouped[owner].append(storage_name)
 
         ordered_sources = sorted(grouped.keys(), key=lambda name: (name != preferred_source, name))
         blocks: List[str] = []
@@ -1242,7 +1895,10 @@ class PromptBuilder:
         max_chars: int = 1600,
     ) -> str:
         funcs_child = self.funcs_childs.get(test_source_name, {}) or {}
-        editable_set = set(editable_functions)
+        editable_set = {
+            (function_ref_owner(name), function_ref_name(name))
+            for name in editable_functions
+        }
         include_set = set(include_files)
         grouped: Dict[str, List[str]] = defaultdict(list)
         seen_keys: Set[Tuple[str, str]] = set()
@@ -1250,23 +1906,56 @@ class PromptBuilder:
 
         for fn_name in editable_functions:
             for dep_fn in self.data_manager.get_direct_child_functions(fn_name, funcs_child):
-                if dep_fn in editable_set:
-                    continue
-                owner = self.data_manager.get_source_name_by_func_name(dep_fn, respect_scope=False)
+                owner = function_ref_owner(dep_fn) or self.data_manager.get_source_name_by_func_name(
+                    dep_fn,
+                    preferred_source=preferred_source,
+                    respect_scope=False,
+                )
                 if not owner or owner not in include_set:
                     continue
-                dep_code = archive.get(owner, {}).get(dep_fn, "") or self.data_manager.get_result(dep_fn, archive, respect_scope=False)
-                signature = self._extract_function_signature(dep_code)
-                if not signature:
+                dep_name = function_ref_name(dep_fn)
+                if (owner, dep_name) in editable_set:
                     continue
-                key = (owner, RustArchiveBuilder._collapse_whitespace(signature))
+                dep_code = archive.get(owner, {}).get(dep_name, "") or self.data_manager.get_result(dep_fn, archive, respect_scope=False)
+                signature = self._extract_function_signature(dep_code)
+                if signature:
+                    symbol = signature
+                else:
+                    source_decl = ""
+                    get_content = getattr(self.data_manager, "get_content", None)
+                    if callable(get_content):
+                        try:
+                            source_content, _, _ = get_content(
+                                dep_fn,
+                                respect_scope=False,
+                                preferred_source=owner,
+                            )
+                            source_decl = RustArchiveBuilder._collapse_whitespace(
+                                str(source_content or "").split("{", 1)[0]
+                            )[:360]
+                        except (TypeError, ValueError):
+                            source_decl = ""
+                    # Never invent a Rust signature. A compact source
+                    # declaration still gives the model parameter/return
+                    # intent without copying another complete function body.
+                    if source_decl:
+                        symbol = (
+                            f"{owner}::{dep_name} [C source declaration: "
+                            f"{source_decl}; Rust body not emitted yet]"
+                        )
+                    else:
+                        symbol = (
+                            f"{owner}::{dep_name} "
+                            "[Rust body not emitted yet; source dependency]"
+                        )
+                key = (owner, RustArchiveBuilder._collapse_whitespace(symbol))
                 if key in seen_keys:
                     continue
-                projected = total_chars + len(signature) + len(owner) + 8
+                projected = total_chars + len(symbol) + len(owner) + 8
                 if projected > max_chars:
                     break
                 seen_keys.add(key)
-                grouped[owner].append(signature)
+                grouped[owner].append(symbol)
                 total_chars = projected
 
         if not grouped:
@@ -1275,7 +1964,9 @@ class PromptBuilder:
         blocks: List[str] = []
         ordered_sources = sorted(grouped.keys(), key=lambda name: (name != preferred_source, name))
         for source in ordered_sources:
-            lines = grouped[source][: self.fix_readonly_dependency_limit]
+            lines = grouped[source][
+                : max(1, int(getattr(self, "fix_readonly_dependency_limit", 12)))
+            ]
             if not lines:
                 continue
             block = [f"[{normalize_rust_module_name(source)}] ({source})"]
@@ -1328,7 +2019,9 @@ class PromptBuilder:
             "CC-MINI 修复策略（泛化约束，避免脆弱补丁）:",
             "- 先做根因定位，再改代码；允许同轮处理同一根因链上的多处问题（如签名、调用点与借用关系联动修复）。",
             "- 优先语义正确修复（类型/借用/trait/签名），不要用临时绕过掩盖错误。",
-            "- 禁止硬编码测试值、删除失败路径、或使用 panic!/todo!/unimplemented! 制造伪通过。",
+            "- 禁止硬编码测试值、删除失败路径、或使用 panic!/todo!/unimplemented! 制造伪通过。"
+            "唯一例外是标准函数退休占位：保留函数身份，提供 `[translation-retired]`、Reason、Caller action，"
+            "且仅在旧 C 机制已被 safe Rust 语义完整取代时使用 `unimplemented!(\"translation-retired\")`。",
             f"- 验收命令必须使用: {compile_cmd}（原样执行，禁止包装）。",
             "- 若失败，简要说明本轮未通过原因，并给出下一轮需规避的错误模式。",
             "- 修改范围以通过验收为准：可跨目标模块联动修改直接相关定义，避免被局部补丁限制。",
@@ -1402,8 +2095,37 @@ class PromptBuilder:
 
         hints = "\n\n".join(chunk for chunk in chunks if chunk).strip()
         if len(hints) > max_chars:
-            hints = hints[:max_chars]
+            return ""
         return hints
+
+    @staticmethod
+    def _extract_complete_c_declarations(
+        raw_details: str,
+        max_chars: int = 32000,
+    ) -> str:
+        """Return complete extract_info bodies without character truncation."""
+        text = str(raw_details or "").strip()
+        if not text:
+            return ""
+
+        marker = "extract_info:"
+        chunks: List[str] = []
+        seen: Set[str] = set()
+        parts = text.split(marker)
+        candidates = parts[1:] if len(parts) > 1 else parts
+        for candidate in candidates:
+            body = candidate.strip()
+            if body.startswith("[") and body.endswith("]"):
+                body = body[1:-1].strip()
+            if not body or body in seen:
+                continue
+            seen.add(body)
+            chunks.append(body)
+
+        declarations = "\n\n".join(chunks).strip()
+        if len(declarations) > max_chars:
+            return ""
+        return declarations
 
     def _build_bootstrap_decl_hints(
         self,
@@ -1428,6 +2150,37 @@ class PromptBuilder:
             except ValueError:
                 continue
 
+            sidecar_resolver = getattr(
+                self.data_manager,
+                "get_source_c_declarations",
+                None,
+            )
+            sidecar_declarations = (
+                sidecar_resolver(source_name)
+                if callable(sidecar_resolver)
+                else []
+            )
+            if sidecar_declarations:
+                for declaration in sidecar_declarations:
+                    code = str(declaration.get("code", "") or "").strip()
+                    if not code:
+                        continue
+                    names = ",".join(
+                        str(name)
+                        for name in declaration.get("names", [])
+                        if str(name)
+                    )
+                    block = (
+                        f"[C declaration file={source_name}.c names={names or declaration.get('id', '')}]\n"
+                        f"{code}"
+                    )
+                    projected = total_chars + len(block) + 2
+                    if projected > max_chars:
+                        continue
+                    blocks.append(block)
+                    total_chars = projected
+                continue
+
             source_bucket = self.data_manager.data[idx] if idx < len(self.data_manager.data) else {}
             source_extra_raw = ""
             if isinstance(source_bucket, dict):
@@ -1443,14 +2196,7 @@ class PromptBuilder:
             ).strip()
             projected = total_chars + len(block) + 2
             if projected > max_chars:
-                remain = max_chars - total_chars
-                if remain <= 0:
-                    break
-                block = block[:remain].rstrip()
-                if not block:
-                    break
-                blocks.append(block)
-                break
+                continue
 
             blocks.append(block)
             total_chars = projected

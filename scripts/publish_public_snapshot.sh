@@ -8,6 +8,7 @@ Usage: scripts/publish_public_snapshot.sh [options]
 Create or update a clean public snapshot repository without copying private Git
 history. By default this script commits the snapshot locally in a temporary
 clone and does not push. Use --push to update the public remote.
+The work directory must be absent or empty.
 
 Options:
   --push                  Push the generated snapshot to the public remote.
@@ -86,7 +87,6 @@ fi
 
 paths=(
   .cc-mini.example.toml
-  .gitignore.public
   LICENSE
   README.md
   README_zh.md
@@ -95,6 +95,7 @@ paths=(
   Tool/LICENSE
   Tool/pyproject.toml
   Tool/requirements.txt
+  Tool/uv.lock
   Tool/Tool_py
   Tool/clean.py
   Tool/decompose.sh
@@ -111,11 +112,23 @@ paths=(
   configs/config.example.ini
   configs/config_c_algorithm.ini
   configs/config_crown.ini
+  configs/tractor.ini
   scripts/README.md
   scripts/run.sh
   scripts/smoke_test.sh
   scripts/publish_public_snapshot.sh
+  ':(exclude)benchmarks/arraylist/build'
+  ':(exclude)benchmarks/c-algorithm/build'
+  ':(exclude)benchmarks/crown/Input/build'
 )
+
+if git cat-file -e HEAD:.gitignore.public 2>/dev/null; then
+  ignore_source=.gitignore.public
+else
+  ignore_source=.gitignore
+fi
+paths+=("$ignore_source")
+
 
 tmp_extract="$(mktemp -d)"
 cleanup() {
@@ -128,38 +141,42 @@ echo "[public-snapshot] public workdir: $workdir"
 echo "[public-snapshot] public remote: $remote_url"
 echo "[public-snapshot] public branch: $branch"
 
-rm -rf "$workdir"
-if git ls-remote --exit-code --heads "$remote_url" "$branch" >/dev/null 2>&1; then
-  git clone --branch "$branch" --single-branch "$remote_url" "$workdir"
+if [[ -e "$workdir" || -L "$workdir" ]]; then
+  if [[ ! -d "$workdir" || -L "$workdir" || -n "$(find "$workdir" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
+    printf 'Choose an empty release directory: %s\n' "$workdir" >&2
+    exit 1
+  fi
+fi
+
+remote_ref="$(git ls-remote --heads "$remote_url" "refs/heads/$branch")"
+if [[ -n "$remote_ref" ]]; then
+  git clone --no-tags --branch "$branch" --single-branch "$remote_url" "$workdir"
+  git -C "$workdir" rm -rq -- .
 else
   mkdir -p "$workdir"
-  git -C "$workdir" init
-  git -C "$workdir" checkout -B "$branch"
+  git -C "$workdir" init -b "$branch"
   git -C "$workdir" remote add origin "$remote_url"
 fi
 
-find "$workdir" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
-
 git archive --format=tar HEAD -- "${paths[@]}" | tar -x -C "$tmp_extract"
-mv "$tmp_extract/.gitignore.public" "$tmp_extract/.gitignore"
+if [[ "$ignore_source" == .gitignore.public ]]; then
+  mv "$tmp_extract/.gitignore.public" "$tmp_extract/.gitignore"
+fi
 cp -a "$tmp_extract"/. "$workdir"/
 
 cd "$workdir"
 git add -A
 
-echo "[public-snapshot] scanning staged content"
-scan_output="$(
-  git grep --cached -n -I -E 'sk-[A-Za-z0-9_-]{16,}|sk_[A-Za-z0-9_-]{16,}|Bearer sk-|/root/ds_test' -- . ':!scripts/publish_public_snapshot.sh' || true
-)"
-
-if [[ -n "$scan_output" ]]; then
-  if grep -Ev 'ask_and_print_callgraph|sk_test_should_be_redacted|mask|masked' <<<"$scan_output" >/tmp/public_snapshot_scan_hits.$$; then
-    echo "[public-snapshot] possible sensitive content found:" >&2
-    cat /tmp/public_snapshot_scan_hits.$$ >&2
-    rm -f /tmp/public_snapshot_scan_hits.$$
-    exit 1
-  fi
-  rm -f /tmp/public_snapshot_scan_hits.$$
+# List matching paths without exposing their contents in the terminal.
+pattern='(^|[^[:alnum:]_])(sk[-_][A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})|-----BEGIN ([A-Z]+ )*PRIVATE KEY-----|/root/ds_test'
+scan_status=0
+scan_files="$(git grep --cached -l -I -E "$pattern" -- . ':!scripts/publish_public_snapshot.sh')" || scan_status=$?
+if [[ "$scan_status" -gt 1 ]]; then
+  exit "$scan_status"
+fi
+if [[ -n "$scan_files" ]]; then
+  printf 'Review these paths before publishing:\n%s\n' "$scan_files" >&2
+  exit 1
 fi
 
 if git diff --cached --quiet; then
@@ -169,10 +186,10 @@ else
 fi
 
 if [[ "$push" -eq 1 ]]; then
-  git push origin "HEAD:$branch" --force-with-lease
+  git push origin "HEAD:$branch"
   echo "[public-snapshot] pushed to $remote_url ($branch)"
 else
   echo "[public-snapshot] snapshot committed locally only"
   echo "[public-snapshot] push with:"
-  echo "  cd $workdir && git push origin HEAD:$branch --force-with-lease"
+  echo "  cd $workdir && git push origin HEAD:$branch"
 fi
