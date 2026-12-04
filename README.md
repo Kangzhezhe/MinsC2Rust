@@ -1,5 +1,7 @@
 # MinsC2Rust
 
+![MinsC2Rust migrates a C codebase to a Rust codebase](assets/project-overview.svg)
+
 Code release for **MinsC2Rust: LLM-Driven Project-Level Code Migration from C to Safe Rust**.
 
 MinsC2Rust is a project-level C-to-Rust migration framework. It follows a
@@ -248,3 +250,5 @@ Please also cite the released artifact when referring to this code package:
 ## License
 
 See [LICENSE](LICENSE).
+
+The overview uses the [C language website logo](https://www.c-language.org/faq). The [Rust Project logo](https://github.com/rust-lang/rust-artwork/blob/main/logo/rust-logo-single-path.svg) is used under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) and scaled to fit.

@@ -1,5 +1,7 @@
 # MinsC2Rust
 
+![MinsC2Rust 将整个 C 代码库转译为 Rust 代码库](assets/project-overview.svg)
+
 **MinsC2Rust: LLM-Driven Project-Level Code Migration from C to Safe Rust** 的代码发布版本。
 
 MinsC2Rust 是一个面向项目级 C 到 Rust 迁移的框架。它采用
@@ -232,3 +234,5 @@ CC-MINI agent 后，可以生成 `cargo test --quiet` 全部通过的 Rust 导�
 ## License
 
 见 [LICENSE](LICENSE)。
+
+首图采用 [C 语言官网的标志](https://www.c-language.org/faq)与 [Rust 项目标志](https://github.com/rust-lang/rust-artwork/blob/main/logo/rust-logo-single-path.svg)，其中 Rust 标志按 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 使用并等比缩放。
